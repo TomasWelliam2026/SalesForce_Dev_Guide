@@ -17,8 +17,8 @@ ringtones, notifications) to the server at all times, and every signed-in app pl
 hear the caller, and everything else Teams plays, without watching the Teams computer. The Teams
 computer itself is silent while its sound is sent. The app shows a **From Teams** level meter for it.
 If the Teams computer isn't sending (because Chrome restarted, for example), the app says so: on the
-Teams computer, right-click the Teams page and choose "Send Teams sound to Safe Job" (or press
-Alt+Shift+S on the Teams tab).
+Teams computer, click the extension's toolbar icon on the Teams tab (or right-click the Teams page and
+choose "Send Teams sound to Safe Job").
 
 What the server does with a call:
 

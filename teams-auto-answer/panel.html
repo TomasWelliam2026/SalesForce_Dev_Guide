@@ -24,7 +24,10 @@
   <!-- Each audio section: a heading, a level bar and one short state word (its title says why). -->
   <div class="section-head">
     <h1>Teams audio</h1>
-    <button type="button" id="stopSound" class="small" hidden title="This computer plays Teams' sound again; the Safe Job app no longer hears it">Stop sending</button>
+    <label class="switch" title="Send Teams sound to Safe Job (off: this computer plays Teams' sound again)">
+      <input type="checkbox" id="soundSwitch" role="switch" aria-label="Send Teams sound to Safe Job">
+      <span class="track"></span>
+    </label>
   </div>
   <div class="bar-row">
     <div class="meter"><div id="teamsFill"></div><span id="teamsPeak"></span></div>

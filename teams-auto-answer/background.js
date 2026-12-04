@@ -8,8 +8,10 @@ const TEAMS_URLS = [
 ];
 const bridges = new Map(); // callId -> { handle, tabId }
 
-// Clicking the toolbar icon opens the connection settings in the browser's right-hand side panel.
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Clicking the toolbar icon opens the side panel (see action.onClicked under "Teams sound"). Chrome
+// doesn't open it by itself: a click that only opens the panel doesn't count as invoking the extension,
+// and that's what lets the Teams tab be captured.
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
 
 // The server URL is in storage.sync; the access token in storage.local, so it never syncs to other devices.
 async function getConfig() {
@@ -143,15 +145,24 @@ async function showVoice(msg) {
 
 // ---- Teams sound: everything the Teams tab plays, sent to the server's /teams-sound all the time ----
 // offscreen.js holds the capture and the connection. Chrome only lets a tab's sound be captured after
-// the user invoked the extension on that tab: the "Send Teams sound to Safe Job" menu item (right-click
-// the Teams page) or Alt+Shift+S there. Opening the side panel, or a click in it, doesn't count (tried
-// live on 2026-12-05: Chrome answers "Extension has not been invoked for the current page"). After that
-// it keeps running, across Teams reloads and while other tabs (Outlook, say) are in front, until Chrome
-// or the extension restarts or the tab is closed. The captured tab is silent on the Teams computer.
+// the user invoked the extension on that tab: a click on the toolbar icon (action.onClicked below), the
+// "Send Teams sound to Safe Job" menu item (right-click the Teams page) or Alt+Shift+S there. A click
+// inside the side panel doesn't count by itself (tried live on 2026-12-05: Chrome answers "Extension has
+// not been invoked for the current page"), but Chrome keeps the toolbar click's permission for the tab
+// until it reloads or navigates away, so the panel's switch can start the capture after one.
+// Once started it keeps running, across Teams reloads and while other tabs (Outlook, say) are in front,
+// until Chrome or the extension restarts, the tab is closed or the switch is turned off. The captured
+// tab is silent on the Teams computer.
 const OFFSCREEN_URL = 'offscreen.html';
 const SOUND_MENU = 'send-teams-sound';
-// The menu item first: on 2026-12-05 it worked every time, Alt+Shift+S only sometimes.
-const SOUND_HOWTO = 'Right-click the Teams page and choose "Send Teams sound to Safe Job" (or press Alt+Shift+S on the Teams tab).';
+const SOUND_HOWTO = 'Click the extension\'s toolbar icon on the Teams tab (or right-click the Teams page and choose "Send Teams sound to Safe Job").';
+
+/** Whether the user wants the Teams sound sent: the side panel's switch, remembered (on by default). */
+async function soundWanted() {
+  const { teamsSoundWanted = true } = await chrome.storage.local.get('teamsSoundWanted');
+  return teamsSoundWanted;
+}
+const setSoundWanted = (on) => chrome.storage.local.set({ teamsSoundWanted: !!on });
 const TEAMS_PAGE = /^https:\/\/teams\.(microsoft\.com|cloud\.microsoft|live\.com)\//;
 
 async function getTabSound() {
@@ -190,7 +201,7 @@ async function tryStartTabSound(tabId) {
   try {
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
   } catch (err) {
-    return { ok: false, message: `Chrome didn't allow capturing the Teams tab (${err.message}).` };
+    return { ok: false, message: `Chrome didn't allow capturing the Teams tab (${err.message}). Click the extension's toolbar icon on the Teams tab, then turn the switch on.` };
   }
   if (!(await hasOffscreen())) {
     await chrome.offscreen.createDocument({
@@ -206,7 +217,7 @@ async function tryStartTabSound(tabId) {
 
 async function stopTabSound() {
   if (await hasOffscreen()) await chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-stop' }).catch(() => {});
-  await setTabSound({ state: 'stopped', reason: 'Stopped from the side panel: the Teams computer plays its own sound again.' });
+  await setTabSound({ state: 'stopped', reason: 'Turned off in the side panel: the Teams computer plays its own sound again.' });
 }
 
 /** The capture dies with the offscreen page (Chrome or the extension restarted): show it as stopped. */
@@ -219,11 +230,24 @@ async function checkTabSound() {
   }
 }
 
+// The toolbar icon: opens the side panel, and on the Teams tab starts sending if the switch is on.
+// sidePanel.open needs the click's user gesture, so it's called before anything is awaited.
+chrome.action.onClicked.addListener((tab) => {
+  chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  (async () => {
+    if (tab.id === undefined || !TEAMS_PAGE.test(tab.url || '') || !(await soundWanted())) return;
+    await startTabSound(tab.id);
+  })();
+});
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === SOUND_MENU && tab?.id !== undefined) startTabSound(tab.id);
+  if (info.menuItemId !== SOUND_MENU || tab?.id === undefined) return;
+  setSoundWanted(true);
+  startTabSound(tab.id);
 });
 chrome.commands.onCommand.addListener((command, tab) => {
-  if (command === 'send-teams-sound' && tab?.id !== undefined) startTabSound(tab.id);
+  if (command !== 'send-teams-sound' || tab?.id === undefined) return;
+  setSoundWanted(true);
+  startTabSound(tab.id);
 });
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const sound = await getTabSound();
@@ -246,10 +270,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (msg.state !== 'stopped') chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-config', ...(await getConfig()) }).catch(() => {});
         break;
       }
-      case 'tab-sound-start': // { tabId }: the same start, for a page of this extension that has a tab to offer
+      case 'tab-sound-start': // { tabId }: the side panel's switch turned on, for the tab it's shown with
+        await setSoundWanted(true);
         sendResponse(await startTabSound(msg.tabId));
         break;
-      case 'tab-sound-stop': // from the side panel
+      case 'tab-sound-stop': // the side panel's switch turned off
+        await setSoundWanted(false);
         await stopTabSound();
         sendResponse({ ok: true });
         break;

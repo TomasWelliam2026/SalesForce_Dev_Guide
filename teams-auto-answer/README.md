@@ -20,7 +20,7 @@ in full.
 - **Teams audio**: the Teams tab's sound as it's sent (offscreen.js measures every 20 ms frame and sends
   the loudest of each 50 ms). The word is **Sending** when all is well. Otherwise it's **Not sent** (the
   hover text says how to start), **Connecting**, **Not reaching server** (captured, but the connection
-  is down) or **No signal**. While it's sent, a small **Stop sending** button sits on the heading.
+  is down) or **No signal**. A switch on the heading turns the sending on and off (see Teams audio below).
 - **Your voice**: the Call Bridge app's audio as this extension receives it (content.js, the same way).
   The word is **Receiving** when the voice arrives and goes into the call. Otherwise it's **No call**,
   **Held** (the app's Send audio is off), **Muted**, **Not reaching caller** or **No signal**.
@@ -44,7 +44,7 @@ Everything else about calls is recorded in the server's log.
 3. Click **Load unpacked** and select this `teams-auto-answer` folder.
 4. Open Teams in a tab (Teams tabs that were already open reload by themselves).
 5. In the Teams tab, allow the microphone when the browser asks, so a permission prompt never holds up a call.
-6. Right-click the Teams page and choose **Send Teams sound to Safe Job**: **Teams audio** starts (see below).
+6. Click the extension's toolbar icon on the Teams tab: the side panel opens and **Teams audio** starts (see below).
 
 ## Connecting to the server
 
@@ -71,15 +71,17 @@ the time: the caller and everyone else in a call or meeting, ringtones, notifica
 operator hears Teams; nothing has to be listened to through JetKVM any more.
 
 - **Starting it takes one click on the Teams tab.** Chrome only lets an extension capture a tab after
-  someone invoked it there: right-click the Teams page and choose **Send Teams sound to Safe Job** (or press
-  **Alt+Shift+S** on the Teams tab; in testing the menu item always worked, the shortcut only sometimes).
-  Opening the side panel doesn't count (Chrome says the extension "has not been invoked for the current
-  page"). This is
-  needed again after every Chrome start or extension update; until then the badge shows **SND** and the
-  app says Teams sound isn't available.
+  someone invoked it there. Clicking the extension's toolbar icon on the Teams tab does that: the side panel
+  opens and sending starts. The right-click item **Send Teams sound to Safe Job** and **Alt+Shift+S** do it
+  too (the shortcut proved unreliable in testing). A click inside the side panel alone doesn't count, but
+  after the toolbar click the panel's switch can turn the sending on and off, until the Teams page reloads.
+  If Chrome refuses, the switch stays off and its word's hover text says to click the toolbar icon again.
+  This is needed again after every Chrome start or extension update; until then the badge shows **SND**
+  and the app says Teams sound isn't available.
 - **This computer is silent while it's sent.** Chrome takes a captured tab's sound off the speakers, and the
-  extension doesn't play it back. **Stop sending** in the side panel gives this computer its sound back
-  (and the app stops hearing Teams).
+  extension doesn't play it back. Turning the side panel's switch off gives this computer its sound back
+  (and the app stops hearing Teams). Off is remembered: the toolbar icon then only opens the panel until
+  the switch is turned on again.
 - **It keeps going in the background.** Working in another tab or window (Outlook, say), Teams reloading,
   or Teams moving a call's media between its frames doesn't interrupt it. It stops when the Teams tab is
   closed. Teams must run in its own tab: one tab is captured at a time, and invoking the extension on

@@ -999,7 +999,7 @@ function stopListening() {
   teams.close();
 }
 
-const TEAMS_SOUND_HOWTO = 'On the Teams computer, right-click the Teams page and choose "Send Teams sound to Safe Job".';
+const TEAMS_SOUND_HOWTO = 'On the Teams computer, click the extension\'s toolbar icon on the Teams tab.';
 
 function showTeamsSoundStatus(status) {
   teamsStatus = status;

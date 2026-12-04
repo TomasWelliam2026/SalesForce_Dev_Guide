@@ -26,9 +26,16 @@
   const session = Object.assign(area(), { name: 'session' });
   window.chrome = {
     storage: { sync: area(), local: area(), session, onChanged: { addListener: fn => listeners.push(fn) } },
-    runtime: { onMessage: { addListener: fn => messages.push(fn) }, sendMessage: () => Promise.resolve() },
+    runtime: {
+      onMessage: { addListener: fn => messages.push(fn) },
+      // Records what the panel asks the background for; a start is answered with __startAnswer.
+      sendMessage: (msg) => { window.__sent.push(msg); return Promise.resolve(msg.type === 'tab-sound-start' ? window.__startAnswer : { ok: true }); },
+    },
+    tabs: { query: () => Promise.resolve([{ id: 7 }]) },
   };
   window.__session = session;
+  window.__sent = [];
+  window.__startAnswer = { ok: true };
   // Animation frames stop in a hidden page (a background tab, the desktop app's hidden pane): a timer
   // stands in, so the test runs either way.
   window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
@@ -57,7 +64,7 @@
   await __session.set({ tabSound: { state: 'sending', title: 'Teams' } });
   await feed('teams-level', -20, true);
   check('teams: sending', read('teamsState'), 'Sending', 'on');
-  const stopShown = !document.getElementById('stopSound').hidden;
+  const switchOnWhileSending = document.getElementById('soundSwitch').checked;
   await feed('teams-level', -20, false);
   check('teams: not reaching server', read('teamsState'), 'Not reaching server', 'off');
   await wait(700);
@@ -65,7 +72,21 @@
   await __session.set({ tabSound: { state: 'stopped', reason: 'The Teams tab was closed.' } });
   await wait(100);
   check('teams: stopped', read('teamsState'), 'Not sent', 'off');
-  const stopHidden = document.getElementById('stopSound').hidden;
+  const switchOffWhenStopped = !document.getElementById('soundSwitch').checked;
+
+  // The switch: on asks to start for the panel's tab; refused, it goes back to off; off asks to stop.
+  const sw = document.getElementById('soundSwitch');
+  __startAnswer = { ok: false, message: 'refused' };
+  sw.click(); await wait(100);
+  const refused = { asked: __sent.at(-1)?.type === 'tab-sound-start' && __sent.at(-1)?.tabId === 7, backOff: !sw.checked };
+  __startAnswer = { ok: true };
+  sw.click(); await wait(50);
+  await __session.set({ tabSound: { state: 'sending', title: 'Teams' } }); await wait(50);
+  const started = { asked: __sent.at(-1)?.type === 'tab-sound-start', on: sw.checked };
+  sw.click(); await wait(50);
+  const stopped = { asked: __sent.at(-1)?.type === 'tab-sound-stop' };
+  await __session.set({ tabSound: { state: 'stopped', reason: 'Turned off in the side panel.' } }); await wait(50);
+  stopped.off = !sw.checked;
 
   const voice = (state) => __session.set({ voice: { callId: 'c', state, packets: 50, time: Date.now() } });
   await voice('sending'); await feed('app-level', -18);
@@ -82,8 +103,9 @@
   // Nothing explanatory printed in the two sections: only headings, bars, state words and the button.
   const audioText = [...document.querySelectorAll('.section-head, .bar-row')].map(e => e.innerText.trim()).join(' | ');
   const paragraphsAfterConnection = [...document.querySelectorAll('p')].filter(p => !['stationStatus', 'connDetail'].includes(p.id)).length;
-  const pass = Object.values(results).every(r => r.ok) && stopShown && stopHidden && paragraphsAfterConnection === 0;
-  document.body.insertAdjacentHTML('beforeend', `<pre>${JSON.stringify({ results, stopShown, stopHidden, paragraphsAfterConnection, audioText, pass }, null, 1)}</pre>`);
+  const switchOk = switchOnWhileSending && switchOffWhenStopped && refused.asked && refused.backOff && started.asked && started.on && stopped.asked && stopped.off;
+  const pass = Object.values(results).every(r => r.ok) && switchOk && paragraphsAfterConnection === 0;
+  document.body.insertAdjacentHTML('beforeend', `<pre>${JSON.stringify({ results, switchOnWhileSending, switchOffWhenStopped, refused, started, stopped, paragraphsAfterConnection, audioText, pass }, null, 1)}</pre>`);
   document.title = pass ? 'PASS' : 'FAIL';
 })();
 </script>

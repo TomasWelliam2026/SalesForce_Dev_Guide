@@ -152,16 +152,26 @@ function drawBars(now) {
 requestAnimationFrame(drawBars);
 
 // ---- Teams audio: the tab capture (see background.js) -------------------------------------------
-// Only the keyboard shortcut and the menu item let Chrome capture the tab: opening this panel, or a
-// button in it, doesn't count as invoking the extension on the Teams tab (see background.js).
-const SOUND_HOWTO = 'Right-click the Teams page and choose "Send Teams sound to Safe Job" (or press Alt+Shift+S on the Teams tab).';
+// The switch is on exactly while the sound is being sent (or connecting). Turning it on starts the
+// capture of the tab this panel is shown with: Chrome allows that once the toolbar icon was clicked on
+// that tab (see background.js); if it refuses, the switch stays off and the word's tooltip says why.
+// Turning it off stops sending, and is remembered: the toolbar icon then only opens this panel.
+const SOUND_HOWTO = 'Click the extension\'s toolbar icon on the Teams tab (or right-click the Teams page and choose "Send Teams sound to Safe Job").';
 let sound = { state: 'stopped' };
 
 function renderSound() {
-  $('stopSound').hidden = sound.state !== 'sending' && sound.state !== 'connecting';
+  $('soundSwitch').checked = sound.state === 'sending' || sound.state === 'connecting';
 }
 
-$('stopSound').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'tab-sound-stop' }).catch(() => {}));
+$('soundSwitch').addEventListener('change', async () => {
+  if (!$('soundSwitch').checked) {
+    await chrome.runtime.sendMessage({ type: 'tab-sound-stop' }).catch(() => {});
+    return;
+  }
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+  const res = tab ? await chrome.runtime.sendMessage({ type: 'tab-sound-start', tabId: tab.id }).catch(() => null) : null;
+  if (!res?.ok) renderSound(); // refused: back to off (the reason is in the word's tooltip)
+});
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes.stationStatus) {
