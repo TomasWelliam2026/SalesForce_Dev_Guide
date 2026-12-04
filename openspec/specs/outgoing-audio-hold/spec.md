@@ -52,4 +52,4 @@ While Send audio is off, the extension's "Your voice" status SHALL show that the
 #### Scenario: Extension status while held
 - **GIVEN** a bridged call with Send audio off in the app
 - **WHEN** the extension updates "Your voice"
-- **THEN** the side panel says the app is holding its audio, and the toolbar badge shows a neutral (not red) state
+- **THEN** the side panel's Your voice label says "Held" in grey, and the toolbar badge shows a neutral (not red) state

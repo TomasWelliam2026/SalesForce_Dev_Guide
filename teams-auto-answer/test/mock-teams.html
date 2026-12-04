@@ -61,7 +61,7 @@
     <button id="hangup">Hang up call</button>
   </div>
   <p>Answering starts a WebRTC loopback call: the caller sends a 440 Hz tone, the local mic is 220 Hz.
-    With the bridge on and an echo server, the caller should hear 440 Hz (their echo) instead of 220 Hz.
+    With the bridge on, the caller no longer hears the 220 Hz mic: silence until an app takes the call.
     <code>await __callerHears()</code> reports what the caller receives.</p>
 
   <!-- Decoys: must never be clicked by the extension. -->
@@ -246,21 +246,21 @@
       call = null;
       logEvent('Call hung up');
     }
-    /** Peak level (dB) of 220 Hz (local mic) and 440 Hz (caller's echo) in what the caller receives over `ms`. */
+    /** Peak level (dB) of 220 Hz (local mic) and 440 Hz (the caller's own tone) in what the caller receives over `ms`. */
     window.__callerHears = async (ms = 300) => {
       if (!call) return null;
       await new Promise(r => setTimeout(r, 300));
       const bins = new Float32Array(call.analyser.frequencyBinCount);
       const at = (hz) => bins[Math.round(hz / (call.ctx.sampleRate / call.analyser.fftSize))];
-      let mic220 = -Infinity, echo440 = -Infinity;
+      let mic220 = -Infinity, caller440 = -Infinity;
       for (const end = performance.now() + ms; ;) {
         call.analyser.getFloatFrequencyData(bins);
         mic220 = Math.max(mic220, at(220));
-        echo440 = Math.max(echo440, at(440));
+        caller440 = Math.max(caller440, at(440));
         if (performance.now() >= end) break;
         await new Promise(r => setTimeout(r, 40));
       }
-      return { mic220: Math.round(mic220), echo440: Math.round(echo440), state: call.teams.connectionState };
+      return { mic220: Math.round(mic220), caller440: Math.round(caller440), state: call.teams.connectionState };
     };
     document.getElementById('hangup').onclick = hangup;
     window.__hangup = hangup;

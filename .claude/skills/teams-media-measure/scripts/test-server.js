@@ -10,5 +10,4 @@ http.createServer = (handler) => orig((req, res) => {
 });
 process.env.BRIDGE_TOKEN ||= 'local-dev-token-not-secret';
 process.env.PORT = '8787';
-process.env.FALLBACK ||= 'echo';
 require(serverJs);

@@ -13,17 +13,18 @@ server, so calls are answered and talked on from the **Call Bridge app** on anot
 - **Mute**, **camera control** and **End call** in the app act on Teams here. The app's **Send audio**
   switch holds its voice without muting Teams.
 
-It shows its connection settings, **Teams audio** and, during a bridged call, **Your voice**, only
-inside the extension (nothing is drawn on the Teams page):
+Its side panel shows the connection settings and two audio sections, each just a live level bar
+with one state word beside it (nothing is drawn on the Teams page). Hovering the word shows the reason
+in full.
 
-- **Teams audio sent**, a live bar in the side panel that moves with the Teams tab's sound as it's sent
-  (offscreen.js measures every 20 ms frame and sends the loudest of each 50 ms), with its level in dBFS
-  and a peak marker: **Sending**, **Not reaching the server** (captured, but the connection is down) or
-  **No signal**.
-- **App audio received**, a second bar that moves with the Call Bridge app's audio as this extension
-  receives it (content.js, the same way): **Receiving**, **Held by the app** (its Send audio is off), or
-  **No signal** when nothing has arrived for half a second.
-- Whether that voice goes into the Teams call, in the side panel and on the toolbar icon's badge:
+- **Teams audio**: the Teams tab's sound as it's sent (offscreen.js measures every 20 ms frame and sends
+  the loudest of each 50 ms). The word is **Sending** when all is well. Otherwise it's **Not sent** (the
+  hover text says how to start), **Connecting**, **Not reaching server** (captured, but the connection
+  is down) or **No signal**. While it's sent, a small **Stop sending** button sits on the heading.
+- **Your voice**: the Call Bridge app's audio as this extension receives it (content.js, the same way).
+  The word is **Receiving** when the voice arrives and goes into the call. Otherwise it's **No call**,
+  **Held** (the app's Send audio is off), **Muted**, **Not reaching caller** or **No signal**.
+- The toolbar icon's badge shows the same:
   **ON** (green) while the voice goes out to the caller, **HOLD** (grey) while the app holds it,
   **MUTE** (grey) while muted, **!** (red) when nothing arrives from the app, or when it arrives but
   Teams sends no audio packets to the caller. page-audio.js measures it once a second: the app's frames
@@ -83,7 +84,7 @@ operator hears Teams; nothing has to be listened to through JetKVM any more.
   or Teams moving a call's media between its frames doesn't interrupt it. It stops when the Teams tab is
   closed. Teams must run in its own tab: one tab is captured at a time, and invoking the extension on
   another Teams tab moves the capture there.
-- It's live only: the side panel and the server drop what can't be sent within about 300 ms, so the app is
+- It's live only: the extension and the server drop what can't be sent within about 300 ms, so the app is
   never behind. Nothing is stored.
 
 ## What happens on a call
@@ -96,7 +97,7 @@ the meeting was joined.
 - The caller is heard in the app through **Teams audio** (above), not through the bridge.
 - What the server sends back (the app's microphone) replaces this computer's microphone in the call.
   The app's **Send audio** switch stops it without muting Teams: Teams here still shows unmuted, and the
-  side panel shows **Held by the app**.
+  side panel's Your voice shows **Held**.
 - Teams' players here keep their volume (the tab capture needs Teams to keep playing); the tab itself is
   never muted either.
 - **Mute is shared.** Mute in the app presses Teams' **Mute mic** here, and Teams' Mute here mutes the
@@ -218,7 +219,7 @@ Open `http://localhost:8765/test/mock-teams.html`. The page runs the real `detec
 `page-audio.js` and `bridge.js` against fake call notifications and decoy "Accept" buttons. Answering starts
 a WebRTC loopback call: the caller sends a 440 Hz tone and the local mic is a 220 Hz tone.
 
-To test the bridge, start the server with `FALLBACK=echo BRIDGE_TOKEN=local-dev-token-not-secret PORT=8787 node ../server/server.js` and run:
+To test the bridge, start the server with `BRIDGE_TOKEN=local-dev-token-not-secret PORT=8787 node ../server/server.js` and run:
 
 ```js
 __bridgeConfig = { serverUrl: 'ws://localhost:8787/call', token: 'local-dev-token-not-secret' };
@@ -228,8 +229,8 @@ await __sendToContent({ type: 'remote-answer', ringId: ring.ringId, action: 'aud
 await __callerHears(2000);   // bridged: mic220 silent (the app's audio replaces it)
 ```
 
-(Since 0.9.0 the bridge sends no caller audio, so the echo fallback has nothing from the mock to echo:
-the caller hears the app's audio, or silence.)
+(Until an app takes the call, the server sends nothing, so the caller hears silence. Take it from an
+app, or the fake one in the server's tests, to send audio in.)
 
 Then `__switchServer()`, `__closeOld()`, `__addOtherSpeaker()` and `__speak(seconds)` simulate Teams moving
 the call to another media server, another participant, and speech; `__out` records the loudness of every
@@ -258,6 +259,8 @@ Each of these pages has a Start button and shows PASS or FAIL in its title:
   self-view shows the app's camera, unmirrored, and goes back to black and mirrored after.
 - `test/background-clock.html` (about 35 s; switch to another tab right after Start): the app's voice goes
   out evenly while the tab is in the background.
+- `test/panel-states.html` (runs by itself, about 5 s): the side panel with a stand-in `chrome.*`, through
+  every Teams audio and Your voice state; each shows its one word and colour, and no sentences.
 
 ## Limitations
 

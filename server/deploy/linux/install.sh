@@ -273,7 +273,6 @@ main() {
       say '# To move the server to another VPS and keep the tokens, copy this file there before running setup.'
       say "BRIDGE_TOKEN=$(new_token)"
       say "OPERATOR_TOKEN=$(new_token)"
-      say 'FALLBACK=silence'
     } > "$ENV_FILE"
     say 'Created .env with new tokens.'
   else

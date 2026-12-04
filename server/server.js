@@ -16,9 +16,9 @@
 //              that falls behind skips frames.
 //   /healthz   Liveness check for your hosting platform.
 //
-// A call nobody has taken is handled by FALLBACK: "silence" (default) or "echo" (the caller
-// hears themselves, from the Teams sound; for testing). Audio is relayed in memory only and never
-// written to disk.
+// A call nobody has taken gets silence: nothing is sent into it until an operator takes it (there is
+// deliberately no option to play the call's own sound back into it). Audio is relayed in memory only
+// and never written to disk.
 // Run it behind TLS (wss://): call audio is private.
 const http = require('http');
 const fs = require('fs');
@@ -30,7 +30,6 @@ const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.HOST || '0.0.0.0'; // 127.0.0.1 when a local HTTPS proxy (Caddy) is the only way in
 const CALL_TOKEN = process.env.BRIDGE_TOKEN || '';
 const OPERATOR_TOKEN = process.env.OPERATOR_TOKEN || CALL_TOKEN;
-const FALLBACK = process.env.FALLBACK === 'echo' ? 'echo' : 'silence';
 const TURN_PORT = Number(process.env.TURN_PORT) || 3478;
 const TURN_USERNAME = 'call-bridge'; // must match turn-server.js
 const HELLO_TIMEOUT_MS = 5000;
@@ -251,7 +250,6 @@ function onCallSocket(ws) {
       if (call.rewinding) return;         // frames still in flight from before a rewind (see resumeCall); they come again
       record(call.in, data);
       if (call.operator) call.operator.send(data, { binary: true });
-      else if (!call.awaitingOperator && FALLBACK === 'echo') ws.send(data, { binary: true });
       return;
     }
     let msg;
@@ -303,10 +301,8 @@ function onCallSocket(ws) {
         log(`call ${id.slice(0, 8)} started (${msg.client || 'unknown client'})${resume ? ', picked up again by the app that had it' : op ? ', answered from the local app' : ''}`);
       }
       call.canRewind = 'have' in msg; // extension 0.5.1 and later
-      // 0.9.0 and later send no caller audio here: the apps hear the caller in the Teams sound (/listen).
-      call.callerAudio = msg.callerAudio !== false;
       // got: the extension sends again every caller frame after this one.
-      sendJson(ws, { type: 'ready', callId: id, format: FORMAT, handler: call.operator ? 'operator' : FALLBACK, iceServers: iceServersFor(ws), got: call.in.count });
+      sendJson(ws, { type: 'ready', callId: id, format: FORMAT, handler: call.operator ? 'operator' : 'silence', iceServers: iceServersFor(ws), got: call.in.count });
       if (resumed) account(call, 'out', replay(call.out, have, ws)); // after 'ready': the extension ignores audio before it
       if (call.hangingUp) sendJson(ws, { type: 'end-call' }); // asked while it was away
       if (call.held) sendJson(ws, { type: 'send-hold', held: true }); // set while it was away
@@ -431,7 +427,7 @@ function onOperatorSocket(ws) {
       authed = true;
       operators.add(ws);
       log(`app connected from ${ws.remote}; ${operators.size} connected`);
-      sendJson(ws, { type: 'ready', format: FORMAT, fallback: FALLBACK, iceServers: iceServersFor(ws) });
+      sendJson(ws, { type: 'ready', format: FORMAT, iceServers: iceServersFor(ws) });
       if (typeof msg.resume === 'string') resumeCall(msg.resume, Math.max(0, Number(msg.have) || 0));
       broadcastCalls();
       return;
@@ -594,13 +590,6 @@ function onTeamsSoundSocket(ws) {
     if (isBinary) {
       if (teamsSound.source !== ws) return;
       for (const l of listeners) if (l.bufferedAmount < LIVE_MAX_BUFFERED) l.send(data, { binary: true });
-      // FALLBACK=echo: a call nobody has taken hears the Teams sound back (0.9.0 extensions send no
-      // caller audio on /call to echo).
-      if (FALLBACK === 'echo') {
-        for (const call of calls.values()) {
-          if (!call.operator && !call.awaitingOperator && !call.callerAudio && call.ws) call.ws.send(data, { binary: true });
-        }
-      }
       return;
     }
     let msg;
@@ -737,7 +726,7 @@ server.on('error', (err) => {
   console.error(`Port ${PORT} is already in use: the bridge server is probably already running (on the VPS, as the "CallBridge Server" task).`);
   process.exit(1);
 });
-server.listen(PORT, HOST, () => log(`bridge server on ${HOST}:${PORT} (fallback: ${FALLBACK})`));
+server.listen(PORT, HOST, () => log(`bridge server on ${HOST}:${PORT}`));
 
 function shutdown() {
   clearInterval(heartbeat);

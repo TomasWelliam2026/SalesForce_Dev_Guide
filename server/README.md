@@ -30,9 +30,9 @@ What the server does with a call:
   presses Teams' own Leave button there, so the call ends for everyone, not just for the bridge.
   The call only ends here once the Teams computer confirms it hung up; if that doesn't come within
   15 s, the log says the call is still on there and it shows in the app again.
-- **Nobody takes it.** `FALLBACK=silence` (default) sends silence. `FALLBACK=echo` plays the caller's
-  own audio back, which is useful for testing. With extension 0.9.0 and later, that audio comes from
-  the Teams sound.
+- **Nobody takes it.** The server sends nothing into the call, so the Teams computer sends silence
+  until an operator takes it. Teams there still shows it as unmuted. There is no setting to play the
+  call's own sound back. A `FALLBACK=` line left in an older `.env` is ignored.
 
 Audio is relayed in memory only. Nothing is written to disk.
 
@@ -63,7 +63,6 @@ BRIDGE_TOKEN=<random secret, 16+ chars> npm start
 | `OPERATOR_TOKEN` | `BRIDGE_TOKEN` | Secret for the operator console. Set a different one so console users can't impersonate the extension. |
 | `PORT` | `8080` | HTTP/WebSocket port |
 | `HOST` | `0.0.0.0` | Interface to listen on. Use `127.0.0.1` when a local HTTPS proxy is the only way in. |
-| `FALLBACK` | `silence` | `silence` or `echo` for calls no operator has taken |
 | `TURN_PORT` | `3478` | UDP port for the camera-control TURN relay (`turn-server.js`); must match on both |
 | `TURN_MIN_PORT` / `TURN_MAX_PORT` | `49152` / `49452` | UDP port range TURN uses to relay media |
 | `PUBLIC_IP` | (none) | This server's public IPv4. `turn-server.js` hands it out as the relay address, which matters behind NAT. Setup fills it in. |
@@ -231,7 +230,7 @@ microphone".
 
 **Send audio** (on the call card) stops your voice going to the caller, and starts it again, without
 muting. Teams on the Teams computer still shows you as unmuted, and **Mute** works as before. Meanwhile
-the Teams computer's side panel shows "Held by the app". Each new call starts with sending on.
+the Teams computer's side panel shows "Held". Each new call starts with sending on.
 
 **Levels.**
 - **From Teams** shows the Teams sound as it arrives, whenever the app is connected.
@@ -250,7 +249,7 @@ Plug your own handler in here, for example a speech bot, instead of the operator
 
 1. The client sends text: `{"type":"hello","token":"…","callId":"<uuid>","caller":"Jane Doe","format":{"encoding":"pcm_s16le","sampleRate":16000,"channels":1,"frameMs":20},"client":"teams-call-answerer/0.5.1","have":0,"sent":0,"since":<ms>}`
    (`have`, `sent` and `since` matter on a reconnect, see below).
-2. The server replies with `{"type":"ready","callId":"…","handler":"operator|echo|silence","iceServers":[…],"got":n}`, or closes with code `4001` for a bad token or `4002` for a bad or missing hello within 5 s. `iceServers` is a standard `RTCConfiguration.iceServers` array pointing at `turn-server.js`, for camera control.
+2. The server replies with `{"type":"ready","callId":"…","handler":"operator|silence","iceServers":[…],"got":n}`, or closes with code `4001` for a bad token or `4002` for a bad or missing hello within 5 s. `iceServers` is a standard `RTCConfiguration.iceServers` array pointing at `turn-server.js`, for camera control.
 3. Both directions then carry **binary** frames: PCM signed 16-bit little-endian, mono, 16 kHz, 20 ms (640 bytes).
    Extension 0.9.0 and later send `"callerAudio":false` in the hello, and no caller frames: the caller
    is heard in the Teams sound instead (see `/teams-sound` below).
@@ -323,7 +322,7 @@ Nothing is held for a listener: one that falls more than 300 ms behind skips fra
 npm test
 ```
 
-The test starts the server on a random port. It checks authentication, the echo fallback,
+The test starts the server on a random port. It checks authentication, silence for an untaken call,
 operator take and hand-back, the Teams sound relay to every listener, the Send audio hold, camera-control signaling relay, and runs the extension's own `bridge.js`
 against the server. It doesn't exercise `turn-server.js` or real WebRTC media (no camera/network in CI);
 see `teams-auto-answer/README.md` for how that was verified against a mock Teams page.

@@ -21,32 +21,23 @@
   </p>
   <p id="connDetail" class="detail">Enter the server URL and access token. It connects automatically.</p>
 
-  <h1>Teams audio</h1>
-  <p class="hint">Everything this Teams tab plays, sent to the Safe Job app all the time. This computer stays silent meanwhile.</p>
-  <p class="pill" id="soundStatus" data-state="off" role="status">
-    <span class="dot"></span><span id="soundText">Not sent</span>
-  </p>
-  <div class="live" id="teamsMeter" hidden>
-    <div class="live-top"><span>Teams audio sent</span><span id="teamsState" class="live-state">…</span></div>
-    <div class="meter"><div id="teamsFill"></div><span id="teamsPeak"></span></div>
-    <div id="teamsDb" class="live-db"></div>
+  <!-- Each audio section: a heading, a level bar and one short state word (its title says why). -->
+  <div class="section-head">
+    <h1>Teams audio</h1>
+    <button type="button" id="stopSound" class="small" hidden title="This computer plays Teams' sound again; the Safe Job app no longer hears it">Stop sending</button>
   </div>
-  <p id="soundDetail" class="detail"></p>
-  <div class="row">
-    <button type="button" id="stopSound" hidden title="This computer plays Teams' sound again; the Safe Job app no longer hears it">Stop sending</button>
+  <div class="bar-row">
+    <div class="meter"><div id="teamsFill"></div><span id="teamsPeak"></span></div>
+    <span id="teamsState" class="live-state" role="status">Not sent</span>
   </div>
 
-  <h1>Your voice</h1>
-  <p class="hint">The Safe Job app's microphone, going into the Teams call.</p>
-  <p class="pill" id="voiceStatus" data-state="off" role="status">
-    <span class="dot"></span><span id="voiceText">No call</span>
-  </p>
-  <div class="live" id="liveMeter" hidden>
-    <div class="live-top"><span>App audio received</span><span id="liveState" class="live-state">…</span></div>
-    <div class="meter"><div id="liveFill"></div><span id="livePeak"></span></div>
-    <div id="liveDb" class="live-db"></div>
+  <div class="section-head">
+    <h1>Your voice</h1>
   </div>
-  <p id="voiceDetail" class="detail">Shows here while a call is bridged to the app.</p>
+  <div class="bar-row">
+    <div class="meter"><div id="liveFill"></div><span id="livePeak"></span></div>
+    <span id="liveState" class="live-state" role="status">No call</span>
+  </div>
 
   <script src="bridge.js"></script>
   <script src="panel.js"></script>

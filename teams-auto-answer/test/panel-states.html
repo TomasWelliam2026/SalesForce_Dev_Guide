@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Side panel states test</title>
+<!-- Runs the real panel.html/panel.js with a stand-in for the chrome.* APIs it uses, drives each Teams
+     audio and Your voice state, and checks the state word, its colour and that no sentences are shown.
+     node test/serve.js 8765, open http://localhost:8765/test/panel-states.html (runs by itself). -->
+<link rel="stylesheet" href="../panel.css">
+<body>
+<script>
+(() => {
+  const area = () => {
+    const data = {};
+    return {
+      data,
+      get: (keys) => Promise.resolve(Object.fromEntries([].concat(keys).filter(k => k in data).map(k => [k, data[k]]))),
+      set(patch) {
+        const changes = {};
+        for (const [k, v] of Object.entries(patch)) { changes[k] = { oldValue: data[k], newValue: v }; data[k] = v; }
+        listeners.forEach(fn => fn(changes, this.name));
+        return Promise.resolve();
+      },
+    };
+  };
+  const listeners = [];
+  const messages = [];
+  const session = Object.assign(area(), { name: 'session' });
+  window.chrome = {
+    storage: { sync: area(), local: area(), session, onChanged: { addListener: fn => listeners.push(fn) } },
+    runtime: { onMessage: { addListener: fn => messages.push(fn) }, sendMessage: () => Promise.resolve() },
+  };
+  window.__session = session;
+  // Animation frames stop in a hidden page (a background tab, the desktop app's hidden pane): a timer
+  // stands in, so the test runs either way.
+  window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+  window.__level = (type, db, sending = true) => messages.forEach(fn => fn({ type, db, sending }));
+})();
+</script>
+<script>
+(async () => {
+  const html = await (await fetch('../panel.html')).text();
+  document.body.insertAdjacentHTML('afterbegin', new DOMParser().parseFromString(html, 'text/html').body.innerHTML.replace(/<script[\s\S]*?<\/script>/g, ''));
+  for (const src of ['../bridge.js', '../panel.js']) {
+    await new Promise((r) => { const s = document.createElement('script'); s.src = src; s.onload = r; document.body.append(s); });
+  }
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
+  const read = (id) => ({ word: document.getElementById(id).textContent, look: document.getElementById(id).dataset.state, tip: document.getElementById(id).title });
+  const feed = async (type, db, sending, ms = 400) => { const end = performance.now() + ms; while (performance.now() < end) { __level(type, db, sending); await wait(50); } };
+  const results = {};
+  const check = (name, got, word, look) => { results[name] = { ...got, ok: got.word === word && got.look === look }; };
+
+  await wait(200);
+  check('teams: never started', read('teamsState'), 'Not sent', 'off');
+  check('voice: no call', read('liveState'), 'No call', 'held');
+  await __session.set({ tabSound: { state: 'connecting', title: 'Teams', reason: '' } });
+  await wait(100);
+  check('teams: connecting', read('teamsState'), 'Connecting', 'wait');
+  await __session.set({ tabSound: { state: 'sending', title: 'Teams' } });
+  await feed('teams-level', -20, true);
+  check('teams: sending', read('teamsState'), 'Sending', 'on');
+  const stopShown = !document.getElementById('stopSound').hidden;
+  await feed('teams-level', -20, false);
+  check('teams: not reaching server', read('teamsState'), 'Not reaching server', 'off');
+  await wait(700);
+  check('teams: no signal', read('teamsState'), 'No signal', 'off');
+  await __session.set({ tabSound: { state: 'stopped', reason: 'The Teams tab was closed.' } });
+  await wait(100);
+  check('teams: stopped', read('teamsState'), 'Not sent', 'off');
+  const stopHidden = document.getElementById('stopSound').hidden;
+
+  const voice = (state) => __session.set({ voice: { callId: 'c', state, packets: 50, time: Date.now() } });
+  await voice('sending'); await feed('app-level', -18);
+  check('voice: receiving', read('liveState'), 'Receiving', 'on');
+  await voice('held'); await wait(100);
+  check('voice: held', read('liveState'), 'Held', 'held');
+  await voice('muted'); await wait(100);
+  check('voice: muted', read('liveState'), 'Muted', 'held');
+  await voice('blocked'); await wait(100);
+  check('voice: not reaching caller', read('liveState'), 'Not reaching caller', 'off');
+  await voice('waiting'); await wait(700);
+  check('voice: no signal', read('liveState'), 'No signal', 'off');
+
+  // Nothing explanatory printed in the two sections: only headings, bars, state words and the button.
+  const audioText = [...document.querySelectorAll('.section-head, .bar-row')].map(e => e.innerText.trim()).join(' | ');
+  const paragraphsAfterConnection = [...document.querySelectorAll('p')].filter(p => !['stationStatus', 'connDetail'].includes(p.id)).length;
+  const pass = Object.values(results).every(r => r.ok) && stopShown && stopHidden && paragraphsAfterConnection === 0;
+  document.body.insertAdjacentHTML('beforeend', `<pre>${JSON.stringify({ results, stopShown, stopHidden, paragraphsAfterConnection, audioText, pass }, null, 1)}</pre>`);
+  document.title = pass ? 'PASS' : 'FAIL';
+})();
+</script>
+</body>

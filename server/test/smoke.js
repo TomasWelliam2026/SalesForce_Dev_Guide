@@ -39,6 +39,7 @@ const isBinary = (m) => !!m.binary;
 
 async function startServer() {
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    // FALLBACK=echo is a setting that no longer exists: it's set here to show that it changes nothing.
     env: { ...process.env, PORT: String(PORT), BRIDGE_TOKEN: TOKEN, FALLBACK: 'echo' }, stdio: ['ignore', 'pipe', 'inherit'],
   });
   server.output = '';
@@ -68,10 +69,10 @@ async function main() {
 
     const call = await open('/call');
     call.send(JSON.stringify({ type: 'hello', token: TOKEN, callId: 'call-0001-abcd', caller: 'Jane Doe', format: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 } }));
-    assert.equal((await call.next(isType('ready'))).handler, 'echo');
+    assert.equal((await call.next(isType('ready'))).handler, 'silence');
     call.send(frame(7));
-    assert.deepEqual((await call.next(isBinary)).binary, frame(7));
-    console.log('ok  untaken call is echoed');
+    await assert.rejects(call.next(isBinary, 500)); // nothing comes back into a call nobody has taken
+    console.log('ok  an untaken call gets silence (a leftover FALLBACK=echo is ignored)');
 
     const op = await open('/operator');
     op.send(JSON.stringify({ type: 'hello', token: TOKEN }));
@@ -163,13 +164,14 @@ async function main() {
     assert.equal(health2.teamsSound.listeners, 2);
     console.log('ok  Teams sound reaches every listening app; wrong tokens are refused');
 
-    // FALLBACK=echo with a 0.9.0 extension (no caller audio on /call): the untaken call hears the Teams sound.
+    // A 0.9.0 extension's untaken call: the Teams sound goes to the apps only, never back into the call.
     const quiet = await open('/call');
-    quiet.send(JSON.stringify({ type: 'hello', token: TOKEN, callId: 'call-0030-abcd', caller: 'Echo', callerAudio: false }));
-    await quiet.next(isType('ready'));
+    quiet.send(JSON.stringify({ type: 'hello', token: TOKEN, callId: 'call-0030-abcd', caller: 'Quiet', callerAudio: false }));
+    assert.equal((await quiet.next(isType('ready'))).handler, 'silence');
     tab.send(frame(32));
-    assert.deepEqual((await quiet.next(isBinary)).binary, frame(32));
-    console.log('ok  echo fallback plays the Teams sound back into an untaken call');
+    assert.deepEqual((await ear1.next(isBinary)).binary, frame(32));
+    await assert.rejects(quiet.next(isBinary, 500));
+    console.log('ok  the Teams sound never goes back into an untaken call');
 
     // Send audio (hold): relayed to the extension, kept for a resumed call, reset for a fresh take.
     const holder = await open('/operator');
@@ -228,12 +230,22 @@ async function main() {
     for (let i = 0; i < 50 && !statuses.includes('live'); i++) await wait(20);
     assert.deepEqual(statuses, ['connecting', 'live']);
     assert.deepEqual(fromBridge.find(isType('resend')), { type: 'resend', from: 0 });
+    // The audio round trip goes through an operator who takes the call.
+    const taker = await open('/operator');
+    taker.send(JSON.stringify({ type: 'hello', token: TOKEN }));
+    await taker.next(isType('ready'));
+    taker.send(JSON.stringify({ type: 'take', callId: 'call-0002-abcd' }));
+    await taker.next(isType('taken'));
     toBridge({ type: 'audio', seq: 1, data: Bridge.toBase64(new Int16Array(320).fill(1234).buffer) });
+    assert.equal(new Int16Array(new Uint8Array((await taker.next(isBinary)).binary).buffer)[100], 1234);
+    taker.send(Buffer.from(new Int16Array(320).fill(-567).buffer));
     for (let i = 0; i < 50 && !fromBridge.some(isType('audio')); i++) await wait(20);
-    const echoed = new Int16Array(Bridge.fromBase64(fromBridge.find(isType('audio')).data));
-    assert.equal(echoed.length, 320);
-    assert.equal(echoed[100], 1234);
+    const heard = new Int16Array(Bridge.fromBase64(fromBridge.find(isType('audio')).data));
+    assert.equal(heard.length, 320);
+    assert.equal(heard[100], -567);
     toBridge({ type: 'stop', reason: 'test done' });
+    await taker.next(isType('released'));
+    taker.close();
     assert.equal(statuses.at(-1), 'ended');
     console.log('ok  extension bridge.js: test, connect, audio round trip, stop');
 

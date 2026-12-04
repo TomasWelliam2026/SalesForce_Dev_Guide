@@ -72,8 +72,7 @@ if (-not (Test-Path $EnvFile)) {
     '# Call bridge server settings. Keep this file private: it holds the two tokens.',
     '# To move the server to another VPS and keep the tokens, copy this file there before running setup.',
     "BRIDGE_TOKEN=$(New-Token)",
-    "OPERATOR_TOKEN=$(New-Token)",
-    'FALLBACK=silence'
+    "OPERATOR_TOKEN=$(New-Token)"
   ) | Set-Content -Encoding ascii $EnvFile
   Write-Host 'Created .env with new tokens.'
 } else {

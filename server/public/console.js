@@ -1104,7 +1104,7 @@ $('mute').addEventListener('click', () => {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'mute', muted: next }));
 });
 // Send audio is this app's alone: it stops (or resumes) sending at once and leaves Teams' mute alone.
-// The Teams computer is told only so its side panel can show "Held by the app".
+// The Teams computer is told only so its side panel can show "Held".
 $('sendAudio').addEventListener('click', () => {
   const next = !held;
   setHeld(next);

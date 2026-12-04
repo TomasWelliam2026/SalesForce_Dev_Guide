@@ -29,7 +29,7 @@ A third connected browser may also be signed in as Jason. It is **not** Sisu; do
 ## 2. Local bridge server
 
 - Start it with `preview_start {name: "bridge-server"}` (from `.claude/launch.json`): port 8787, token
-  `local-dev-token-not-secret`, echo fallback. Never start servers with Bash.
+  `local-dev-token-not-secret`. A call no app has taken gets silence. Never start servers with Bash.
 - After changing anything in `server/server.js` or adding a file under `server/public/` (the `STATIC`
   map), restart: `preview_stop` + `preview_start`. Public files are served `no-cache`, so a page reload
   picks up edits to existing files without a restart.

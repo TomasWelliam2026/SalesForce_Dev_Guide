@@ -62,33 +62,22 @@ $('showToken').addEventListener('click', () => {
 
 // ---- Your voice: the app's microphone going into the Teams call (see background.js showVoice) ----
 const VOICE_STALE_MS = 4000; // no report for this long: the call (or the Teams tab) is gone
+// One word per state on the bar; the sentence is its tooltip. off = no call; see background.js voiceState().
 const VOICE = {
-  off: { label: 'No call', pill: 'off', detail: 'Shows here while a call is bridged to the app.' },
-  sending: { label: 'Sent to the caller', pill: 'connected', detail: 'The app\'s voice is going into the Teams call.' },
-  held: { label: 'Held by the app', pill: 'connecting', detail: 'The app\'s Send audio is off: the caller hears nothing from the app until it\'s turned on again. Teams still shows unmuted.' },
-  muted: { label: 'Muted', pill: 'connecting', detail: 'Muted (in the app or in Teams): the caller hears nothing.' },
-  waiting: { label: 'Nothing from the app', pill: 'disconnected', detail: 'No voice is arriving from the app. Is the call taken there, and is its microphone working?' },
-  blocked: { label: 'Not reaching the caller', pill: 'disconnected', detail: 'The app\'s voice arrives here, but Teams isn\'t sending it to the caller.' },
+  off: { word: 'No call', look: 'held', why: "Shows a level while a call is bridged to the Safe Job app." },
+  sending: { word: 'Receiving', look: 'on', why: "The app's voice arrives here and goes into the Teams call." },
+  held: { word: 'Held', look: 'held', why: "The app's Send audio is off: the caller hears nothing from the app until it's turned on again. Teams still shows unmuted." },
+  muted: { word: 'Muted', look: 'held', why: "Muted (in the app or in Teams): the caller hears nothing." },
+  waiting: { word: 'No signal', look: 'off', why: "No voice is arriving from the app. Is the call taken there, and is its microphone working?" },
+  blocked: { word: 'Not reaching caller', look: 'off', why: "The app's voice arrives here, but Teams isn't sending it to the caller." },
 };
 let voice = null;
 
-function renderVoice() {
-  const fresh = voice && Date.now() - voice.time < VOICE_STALE_MS;
-  const state = fresh ? voice.state : 'off';
-  const v = VOICE[state] || VOICE.off;
-  $('voiceStatus').dataset.state = v.pill;
-  $('voiceText').textContent = v.label;
-  $('voiceDetail').dataset.state = v.pill;
-  $('voiceDetail').textContent = state === 'sending' ? `${v.detail} ${voice.packets ?? '–'} packets/s to the caller.` : v.detail;
-}
-setInterval(renderVoice, 1000); // ages a report out when the call is gone
-
 // ---- Live bars: levels sent every 50 ms -------------------------------------------------------------
-// "App audio received": the app's audio as the extension receives it (content.js, 'app-level').
-// "Teams audio sent": the Teams tab's sound as the capture sends it (offscreen.js, 'teams-level').
+// Your voice: the app's audio as the extension receives it (content.js, 'app-level').
+// Teams audio: the Teams tab's sound as the capture sends it (offscreen.js, 'teams-level').
 // Both use one model: -60..0 dBFS, a level held 150 ms then falling 30 dB/s, a peak marker held 1.5 s.
-const NO_SIGNAL_MS = 500;   // no level for this long: "No signal"
-const SHOW_FOR_MS = 5000;   // the app bar stays this long after the last level (then the call is over)
+const NO_SIGNAL_MS = 500;   // no level for this long: the bar empties
 const FLOOR_DB = -60;       // the bar's empty end; speech sits around -30..-10 dBFS
 const FALL_DB_PER_S = 30;   // how fast the bar falls after a loud moment
 const HOLD_MS = 150;        // a level is held this long before the bar falls
@@ -99,8 +88,6 @@ const share = (db) => Math.max(0, Math.min(100, ((db - FLOOR_DB) / -FLOOR_DB) * 
 function meter(fill, peakMark) {
   const m = { level: FLOOR_DB, raisedAt: 0, peak: FLOOR_DB, peakAt: 0, at: 0 };
   return {
-    get at() { return m.at; },
-    get level() { return m.level; },
     feed(db) {
       const now = performance.now();
       m.at = now;
@@ -109,7 +96,7 @@ function meter(fill, peakMark) {
     },
     /** Moves the bar; returns whether levels are still arriving. */
     draw(now, dt) {
-      const receiving = now - m.at < NO_SIGNAL_MS;
+      const receiving = m.at > 0 && now - m.at < NO_SIGNAL_MS; // never fed: not receiving, even in the first 500 ms
       if (!receiving) m.level = m.peak = FLOOR_DB;
       else if (now - m.raisedAt > HOLD_MS) m.level = Math.max(FLOOR_DB, m.level - FALL_DB_PER_S * dt);
       if (now - m.peakAt > PEAK_HOLD_MS) m.peak = Math.max(m.level, m.peak - FALL_DB_PER_S * dt);
@@ -129,57 +116,49 @@ chrome.runtime.onMessage.addListener((msg) => {
   else if (msg?.type === 'teams-level') { teamsBar.feed(msg.db); teamsSending = !!msg.sending; }
 });
 
+/** A bar's state word: its text, colour (data-state) and, as the tooltip, the reason. */
+function showState(el, word, look, why) {
+  if (el.textContent !== word) el.textContent = word;
+  el.dataset.state = look;
+  if (el.title !== why) el.title = why;
+}
+
 let lastDraw = 0;
 function drawBars(now) {
   requestAnimationFrame(drawBars);
   const dt = lastDraw ? (now - lastDraw) / 1000 : 0;
   lastDraw = now;
 
+  // Your voice
   const fresh = voice && Date.now() - voice.time < VOICE_STALE_MS;
-  const inCall = fresh || (appBar.at && now - appBar.at < SHOW_FOR_MS);
-  $('liveMeter').hidden = !inCall;
-  if (inCall) {
-    const receiving = appBar.draw(now, dt);
-    const held = fresh && voice.state === 'held';
-    $('liveState').textContent = receiving ? 'Receiving' : held ? 'Held by the app' : 'No signal';
-    $('liveState').dataset.state = receiving ? 'on' : held ? 'held' : 'off';
-    $('liveDb').textContent = receiving ? `${Math.round(appBar.level)} dBFS`
-      : held ? 'The app holds its audio (Send audio is off).' : 'Nothing is arriving from the app.';
-  }
+  const arriving = appBar.draw(now, dt);
+  let v = VOICE[fresh ? voice.state : arriving ? 'sending' : 'off'] || VOICE.off;
+  if (v === VOICE.sending && !arriving) v = VOICE.waiting;
+  const why = v === VOICE.sending && fresh && voice.packets != null ? `${v.why} ${voice.packets} packets/s to the caller.` : v.why;
+  showState($('liveState'), v.word, v.look, why);
 
-  const capturing = sound.state === 'sending' || sound.state === 'connecting';
-  $('teamsMeter').hidden = !capturing;
-  if (capturing) {
-    const measuring = teamsBar.draw(now, dt);
-    const out = measuring && teamsSending;
-    $('teamsState').textContent = out ? 'Sending' : measuring ? 'Not reaching the server' : 'No signal';
-    $('teamsState').dataset.state = out ? 'on' : 'off';
-    $('teamsDb').textContent = !measuring ? 'Nothing is coming from the Teams tab.'
-      : `${Math.round(teamsBar.level)} dBFS${out ? '' : ': the sound isn\'t reaching the server (see Server connection).'}`;
+  // Teams audio
+  const measuring = teamsBar.draw(now, dt);
+  if (sound.state === 'sending' || sound.state === 'connecting') {
+    const from = `From the tab "${sound.title || 'Teams'}".`;
+    if (measuring && teamsSending) showState($('teamsState'), 'Sending', 'on', from);
+    else if (measuring) showState($('teamsState'), 'Not reaching server', 'off', `${from} The sound isn't reaching the server (see Server connection).`);
+    else if (sound.state === 'connecting') showState($('teamsState'), 'Connecting', 'wait', `${from} ${sound.reason || 'Connecting to the server…'}`);
+    else showState($('teamsState'), 'No signal', 'off', `${from} Nothing is coming from the Teams tab.`);
+  } else {
+    showState($('teamsState'), 'Not sent', 'off', `${sound.reason || 'Not started yet.'} ${SOUND_HOWTO}`);
   }
 }
 requestAnimationFrame(drawBars);
 
 // ---- Teams audio: the tab capture (see background.js) -------------------------------------------
-const SOUND = {
-  sending: { label: 'Sending', pill: 'connected' },
-  connecting: { label: 'Connecting…', pill: 'connecting' },
-  stopped: { label: 'Not sent', pill: 'disconnected' },
-};
 // Only the keyboard shortcut and the menu item let Chrome capture the tab: opening this panel, or a
 // button in it, doesn't count as invoking the extension on the Teams tab (see background.js).
 const SOUND_HOWTO = 'Right-click the Teams page and choose "Send Teams sound to Safe Job" (or press Alt+Shift+S on the Teams tab).';
 let sound = { state: 'stopped' };
 
 function renderSound() {
-  const state = SOUND[sound.state] ? sound.state : 'stopped';
-  $('soundStatus').dataset.state = SOUND[state].pill;
-  $('soundText').textContent = SOUND[state].label;
-  $('soundDetail').dataset.state = SOUND[state].pill;
-  $('soundDetail').textContent = state === 'stopped'
-    ? `${sound.reason || 'Not started yet.'} ${SOUND_HOWTO}`
-    : `From the tab "${sound.title || 'Teams'}".${sound.reason ? ` ${sound.reason}` : ''}`;
-  $('stopSound').hidden = state === 'stopped';
+  $('stopSound').hidden = sound.state !== 'sending' && sound.state !== 'connecting';
 }
 
 $('stopSound').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'tab-sound-stop' }).catch(() => {}));
@@ -189,10 +168,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     stationStatus = changes.stationStatus.newValue || { state: 'off' };
     render();
   }
-  if (area === 'session' && changes.voice) {
-    voice = changes.voice.newValue || null;
-    renderVoice();
-  }
+  if (area === 'session' && changes.voice) voice = changes.voice.newValue || null;
   if (area === 'session' && changes.tabSound) {
     sound = changes.tabSound.newValue || { state: 'stopped' };
     renderSound();
@@ -205,7 +181,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
   stationStatus = (await chrome.storage.session.get('stationStatus')).stationStatus || stationStatus;
   render();
   voice = (await chrome.storage.session.get('voice')).voice || null;
-  renderVoice();
   sound = (await chrome.storage.session.get('tabSound')).tabSound || sound;
   renderSound();
 })();
