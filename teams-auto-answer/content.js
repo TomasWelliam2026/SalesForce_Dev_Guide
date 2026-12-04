@@ -63,8 +63,9 @@
   }
 
   // ---- Audio bridge ------------------------------------------------------------------------
-  // page-audio.js (page world) taps the call audio; this script relays it to the background
-  // worker, which holds the WebSocket to the server. Base64 because extension ports carry JSON.
+  // page-audio.js (page world) puts the app's voice into the call; this script relays it from the
+  // background worker, which holds the WebSocket to the server. Base64 because extension ports carry
+  // JSON. The caller isn't sent from here: the tab capture (offscreen.js) carries everything Teams plays.
   const B = globalThis.TeamsCallBridge;
   const pageChannel = new MessageChannel();
   const pagePort = pageChannel.port1;
@@ -73,13 +74,7 @@
   let armRequestedAt = 0; // last time *this* frame asked the background worker to arm, any reason
   const callers = new Map(); // callId -> { caller, ringId }, from the arm message
 
-  // The caller's audio of the current call, numbered, with the last minute of it kept: whatever didn't
-  // reach the server (connection dropped, background worker restarted) is sent again from here.
-  const KEEP_FRAMES = 3000;   // 60 s of 20 ms frames
   const REOPEN_FOR_MS = 60000;
-  let kept = [];              // [{ seq, data: base64 }]
-  let produced = 0;           // frames the page has handed us in this call
-  let posted = 0;             // the last frame posted to the background worker
   let received = 0;           // the app's frames delivered to the page in this call
   let reopenSince = 0;        // set while the link to the background worker is being reopened
 
@@ -108,26 +103,6 @@
     send({ type: 'app-level', callId: bridgeCallId, db: Math.round(levelDb * 10) / 10 });
     levelDb = SILENT_DB;
     levelSentAt = now;
-  }
-
-  function keepFrame(pcm) {
-    kept.push({ seq: ++produced, data: B.toBase64(pcm) });
-    if (kept.length > KEEP_FRAMES) kept.shift();
-    postFrames();
-  }
-
-  /** Posts every kept frame after `posted`, in order. */
-  function postFrames() {
-    if (!bridgePort || !kept.length) return;
-    if (posted + 1 < kept[0].seq) {
-      const gone = kept[0].seq - 1 - posted;
-      bridgePort.postMessage({ type: 'note', message: `${(gone / 50).toFixed(1)} s of the caller's audio was too old to send again` });
-      posted = kept[0].seq - 1;
-    }
-    for (let i = posted + 1 - kept[0].seq; i < kept.length; i++) {
-      bridgePort.postMessage({ type: 'audio', seq: kept[i].seq, data: kept[i].data });
-      posted = kept[i].seq;
-    }
   }
 
   // ---- Mute: the local app controls this computer's voice entirely -------------------------
@@ -254,6 +229,10 @@
   const HANG_UP_CHECK_MS = 5000;
   function hangUp(callId) {
     const button = hangupButton();
+    if (!button && sawCallUi) {
+      endGoneCall(callId, 'The app pressed End call, and Teams no longer shows the call here (no Leave button) but kept its media connection open: ending the bridge.');
+      return;
+    }
     if (!button) {
       bridgePort?.postMessage({ type: 'note', message: `The app pressed End call, but there's no Leave/Hang up button in this ${window === top ? 'page' : 'frame'} (${location.host}) to press: the call is still on in Teams.` });
       return;
@@ -266,9 +245,36 @@
         bridgePort?.postMessage({ type: 'note', message: `The app pressed End call and Teams' "${label}" button was pressed, but the call is still on in Teams ${HANG_UP_CHECK_MS / 1000} s later.` });
         return;
       }
-      bridgePort?.postMessage({ type: 'note', message: `Teams left the call for the app's End call but kept its media connection open: ending the bridge.` });
-      pagePort.postMessage({ type: 'stop', callId, reason: 'Call ended.' });
+      endGoneCall(callId, `Teams left the call for the app's End call but kept its media connection open: ending the bridge.`);
     }, HANG_UP_CHECK_MS);
+  }
+
+  // Teams can keep a call's media connection open after the call has ended (seen in Teams inside
+  // Outlook: no audio packets come in any more, the connection still "connected"), and the bridge
+  // otherwise ends only when that connection closes. So once this page has shown the call's Leave
+  // button, that button gone and no audio packets coming in for CALL_GONE_MS mean the call is over.
+  // page-audio.js counts the packets (inPackets in its voice report, once a second). A page that
+  // never showed the Leave button (the call's screen is in another frame) has nothing to go by and waits.
+  const CALL_GONE_MS = 10000;
+  let sawCallUi = false;
+  let callUiGoneAt = 0;
+  let packetsInAt = 0; // the last time audio packets from the caller were counted
+
+  function checkCallGone() {
+    if (!bridgeCallId) return;
+    if (hangupButton()) { sawCallUi = true; callUiGoneAt = 0; return; }
+    if (!sawCallUi) return;
+    const now = Date.now();
+    callUiGoneAt ||= now;
+    if (now - callUiGoneAt < CALL_GONE_MS || now - packetsInAt < CALL_GONE_MS) return;
+    endGoneCall(bridgeCallId, `Teams no longer shows the call (no Leave button) and no audio has come in from the caller for ${CALL_GONE_MS / 1000} s, but Teams kept its media connection open: ending the bridge.`);
+  }
+  setInterval(checkCallGone, 1000);
+
+  function endGoneCall(callId, why) {
+    sawCallUi = false; // once is enough: the bridge is stopping
+    bridgePort?.postMessage({ type: 'note', message: why });
+    pagePort.postMessage({ type: 'stop', callId, reason: 'Call ended.' });
   }
 
   /** Best effort; unlike a ring toast, there's no caller name to read off a meeting someone joined.
@@ -298,9 +304,11 @@
     appMuted = false;
     reportedMute = null;
     syncCameraState(false); // a new call starts without video until the app sends its camera
-    kept = [];
-    produced = posted = received = 0;
+    received = 0;
     reopenSince = 0;
+    sawCallUi = false;
+    callUiGoneAt = 0;
+    packetsInAt = Date.now();
     connectBridge(callId);
   }
 
@@ -320,13 +328,13 @@
         const pcm = B.fromBase64(msg.data);
         measureAppAudio(pcm); // before it's handed over (the transfer empties it here)
         pagePort.postMessage({ type: 'audio', callId, pcm }, [pcm]);
-      } else if (msg.type === 'resend') {
-        posted = Math.min(msg.from, produced); // the server has frames up to here: send the rest again
-        postFrames();
       } else if (msg.type === 'connected') {
         reopenSince = 0;
       } else if (msg.type === 'mute') {
         appSetMute(!!msg.muted);
+      } else if (msg.type === 'send-hold') {
+        // The app's Send audio switch: the app stops sending; the page only shows it ("Your voice").
+        pagePort.postMessage({ type: 'hold', callId, held: !!msg.held });
       } else if (msg.type === 'stop') {
         pagePort.postMessage({ type: 'stop', callId, reason: msg.reason });
       } else if (msg.type === 'ice-servers') {
@@ -352,7 +360,7 @@
       }
       setTimeout(() => { if (bridgeCallId === callId && !bridgePort) connectBridge(callId); }, 500);
     });
-    bridgePort.postMessage({ type: 'start', callId, ...callers.get(callId), have: received, sent: posted });
+    bridgePort.postMessage({ type: 'start', callId, ...callers.get(callId), have: received, sent: 0 });
     reportedMute = null;
     syncMute(); // tells the app its (unmuted) state and unmutes Teams to match
   }
@@ -362,15 +370,14 @@
       case 'started':
         openBridge(data.callId);
         break;
-      case 'audio':
-        if (bridgeCallId) keepFrame(data.pcm);
-        break;
       case 'note':
         // Worth knowing after the call (e.g. Teams switched media connections): goes to the server log.
         bridgePort?.postMessage({ type: 'note', message: data.message });
         break;
       case 'voice': // once a second during a bridged call: is the app's voice going into it? (side panel, toolbar icon)
-        if (bridgeCallId === data.callId) send(data);
+        if (bridgeCallId !== data.callId) break;
+        if (data.inPackets !== 0) packetsInAt = Date.now(); // null: not counted yet
+        send(data);
         break;
       case 'stopped':
         send({ type: 'voice', callId: data.callId, ended: true });

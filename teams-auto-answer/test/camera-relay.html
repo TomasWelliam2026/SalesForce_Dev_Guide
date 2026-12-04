@@ -1,0 +1,124 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Camera relay test</title>
+<!-- Checks Teams' self-view with camera control: Teams' camera request gets the relay video track,
+     black until the app's camera is sent; then the same track (so Teams' own self-view, wherever it is)
+     shows the app's camera, unmirrored; black again and mirrored as before after the camera stops.
+     The "app" here sends a red canvas over a WebRTC connection, signaled like the real one.
+     Last, the call ends while the camera is on again: the bridge must still report that it stopped
+     (it didn't, live on 2026-12-05, and kept the call's server link open).
+     node test/serve.js 8765, open http://localhost:8765/test/camera-relay.html, press Start. -->
+<script>window.__NativePC = window.RTCPeerConnection;</script>
+<script src="../page-audio.js"></script>
+<button id="start">Start</button>
+<video id="self" autoplay muted playsinline width="160" height="90" style="transform: scaleX(-1); background: #888"></video>
+<!-- Like a meeting's self-view: Teams plays its own copy of the camera track, not the track itself. -->
+<video id="selfCopy" autoplay muted playsinline width="160" height="90" style="transform: scaleX(-1); background: #888"></video>
+<pre id="out"></pre>
+<script>
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += `${s}\n`; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const self = document.getElementById('self');
+
+/** The colour in the middle of the self-view, as [r, g, b]. */
+function centre() {
+  const c = document.createElement('canvas');
+  c.width = 16; c.height = 16;
+  const g = c.getContext('2d');
+  g.drawImage(self, 0, 0, 16, 16);
+  return [...g.getImageData(8, 8, 1, 1).data.slice(0, 3)];
+}
+const isBlack = ([r, g, b]) => r < 30 && g < 30 && b < 30;
+const isRed = ([r, g, b]) => r > 150 && g < 80 && b < 80;
+
+document.getElementById('start').onclick = async () => {
+  const ch = new MessageChannel();
+  window.postMessage({ __tca: 'connect' }, '*', [ch.port2]);
+  const notes = [];
+  let op = null;
+  ch.port1.onmessage = ({ data }) => {
+    if (data.type === 'video-answer') op.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+    else if (data.type === 'video-ice') { if (data.candidate) op.addIceCandidate(data.candidate); }
+    else if (data.type === 'video-state') notes.push(`video ${data.active ? 'on' : 'off'}`);
+    else if (data.type !== 'voice') notes.push(data.type);
+  };
+
+  // Teams asks for a camera: it gets the relay track, which its self-view plays.
+  const cam = await navigator.mediaDevices.getUserMedia({ video: true });
+  self.srcObject = cam;
+  const selfCopy = document.getElementById('selfCopy');
+  selfCopy.srcObject = new MediaStream([cam.getVideoTracks()[0].clone()]);
+  await wait(1000);
+  const before = centre();
+
+  // A loopback call to bridge (camera control needs one).
+  const ctx = new AudioContext();
+  await ctx.resume();
+  const dest = ctx.createMediaStreamDestination();
+  const osc = new OscillatorNode(ctx, { frequency: 440 });
+  osc.connect(dest);
+  osc.start();
+  const a = new window.__NativePC();
+  const b = new RTCPeerConnection();
+  a.onicecandidate = (e) => e.candidate && b.addIceCandidate(e.candidate);
+  b.onicecandidate = (e) => e.candidate && a.addIceCandidate(e.candidate);
+  b.ontrack = (e) => { const el = new Audio(); el.muted = true; el.srcObject = new MediaStream([e.track]); el.play().catch(() => {}); };
+  a.addTrack(dest.stream.getAudioTracks()[0]);
+  b.addTransceiver('audio', { direction: 'sendrecv' });
+  b.addTransceiver(cam.getVideoTracks()[0], { direction: 'sendrecv' });
+  await a.setLocalDescription(await a.createOffer());
+  await b.setRemoteDescription(a.localDescription);
+  await b.setLocalDescription(await b.createAnswer());
+  await a.setRemoteDescription(b.localDescription);
+  for (let i = 0; i < 50 && b.connectionState !== 'connected'; i++) await wait(100);
+  ch.port1.postMessage({ type: 'arm', callId: 't1' });
+  for (let i = 0; i < 30 && !notes.includes('started'); i++) await wait(100);
+
+  // The app's camera: a red canvas, offered over WebRTC like console.js does.
+  const canvas = document.createElement('canvas');
+  canvas.width = 320; canvas.height = 240;
+  const g = canvas.getContext('2d');
+  const paint = () => { g.fillStyle = '#e00'; g.fillRect(0, 0, 320, 240); };
+  paint();
+  const painter = setInterval(paint, 60);
+  op = new window.__NativePC();
+  op.onicecandidate = (e) => ch.port1.postMessage({ type: 'video-ice', callId: 't1', candidate: e.candidate ? e.candidate.toJSON() : null });
+  op.addTransceiver(canvas.captureStream(15).getVideoTracks()[0], { direction: 'sendonly' });
+  await op.setLocalDescription(await op.createOffer());
+  ch.port1.postMessage({ type: 'video-offer', callId: 't1', sdp: op.localDescription.sdp });
+  await wait(4000);
+  const during = centre();
+  const transformDuring = getComputedStyle(self).transform;
+  const copyTransformDuring = getComputedStyle(selfCopy).transform;
+
+  ch.port1.postMessage({ type: 'video-stop', callId: 't1' });
+  await wait(1500);
+  const after = centre();
+  const transformAfter = getComputedStyle(self).transform;
+  const copyTransformAfter = getComputedStyle(selfCopy).transform;
+  // The camera again, then the call ends with it still on.
+  op.close();
+  op = new window.__NativePC();
+  op.onicecandidate = (e) => ch.port1.postMessage({ type: 'video-ice', callId: 't1', candidate: e.candidate ? e.candidate.toJSON() : null });
+  op.addTransceiver(canvas.captureStream(15).getVideoTracks()[0], { direction: 'sendonly' });
+  await op.setLocalDescription(await op.createOffer());
+  ch.port1.postMessage({ type: 'video-offer', callId: 't1', sdp: op.localDescription.sdp });
+  await wait(3000);
+  const onAgain = notes.filter(n => n === 'video on').length === 2;
+  b.close();
+  await wait(2500);
+  const stoppedWithCamera = notes.includes('stopped');
+  clearInterval(painter);
+
+  const result = {
+    trackKind: cam.getVideoTracks()[0].constructor.name,
+    before, during, after, transformDuring, transformAfter, copyTransformDuring, copyTransformAfter, onAgain, stoppedWithCamera, notes,
+  };
+  result.pass = isBlack(before) && isRed(during) && isBlack(after) && transformDuring === 'none' && copyTransformDuring === 'none'
+    && copyTransformAfter.startsWith('matrix(-1')
+    && transformAfter.startsWith('matrix(-1') && onAgain && stoppedWithCamera && notes.includes('video on') && notes.includes('video off');
+  log(JSON.stringify(result, null, 1));
+  document.title = result.pass ? 'PASS' : 'FAIL';
+};
+</script>

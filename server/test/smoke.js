@@ -102,7 +102,7 @@ async function main() {
     me.send(JSON.stringify({ type: 'hello', token: TOKEN }));
     await me.next(isType('ready'));
     me.send(JSON.stringify({ type: 'take', callId: 'call-0010-abcd' }));
-    assert.deepEqual(await me.next(isType('taken')), { type: 'taken', callId: 'call-0010-abcd', caller: 'Ann', muted: false, seq: 0, got: 0 });
+    assert.deepEqual(await me.next(isType('taken')), { type: 'taken', callId: 'call-0010-abcd', caller: 'Ann', muted: false, held: false, seq: 0, got: 0 });
     ext.send(frame(11));
     assert.deepEqual((await me.next(isBinary)).binary, frame(11));
     me.terminate(); // the app's network drops
@@ -134,6 +134,73 @@ async function main() {
     late.close();
     me.close();
     console.log('ok  an app resuming a call that ended meanwhile is told it ended');
+
+    // Teams sound: the extension sends everything the Teams tab plays to /teams-sound, and every
+    // signed-in app hears it live on /listen.
+    const badListen = await open('/listen');
+    badListen.send(JSON.stringify({ type: 'hello', token: 'wrong' }));
+    assert.equal(await badListen.closed, 4001);
+    const ear1 = await open('/listen');
+    ear1.send(JSON.stringify({ type: 'hello', token: TOKEN }));
+    await ear1.next(isType('ready'));
+    assert.equal((await ear1.next(isType('teams-sound'))).live, false);
+    const ear2 = await open('/listen');
+    ear2.send(JSON.stringify({ type: 'hello', token: TOKEN }));
+    await ear2.next(isType('teams-sound'));
+    const badSound = await open('/teams-sound');
+    badSound.send(JSON.stringify({ type: 'hello', token: 'wrong' }));
+    assert.equal(await badSound.closed, 4001);
+    const tab = await open('/teams-sound');
+    tab.send(JSON.stringify({ type: 'hello', token: TOKEN, client: 'test tab', format: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 } }));
+    await tab.next(isType('ready'));
+    assert.equal((await ear1.next(isType('teams-sound'))).live, true);
+    assert.equal((await ear2.next(isType('teams-sound'))).live, true);
+    tab.send(frame(31));
+    assert.deepEqual((await ear1.next(isBinary)).binary, frame(31));
+    assert.deepEqual((await ear2.next(isBinary)).binary, frame(31));
+    let health2 = await (await fetch(`http://127.0.0.1:${PORT}/healthz`)).json();
+    assert.equal(health2.teamsSound.live, true);
+    assert.equal(health2.teamsSound.listeners, 2);
+    console.log('ok  Teams sound reaches every listening app; wrong tokens are refused');
+
+    // FALLBACK=echo with a 0.9.0 extension (no caller audio on /call): the untaken call hears the Teams sound.
+    const quiet = await open('/call');
+    quiet.send(JSON.stringify({ type: 'hello', token: TOKEN, callId: 'call-0030-abcd', caller: 'Echo', callerAudio: false }));
+    await quiet.next(isType('ready'));
+    tab.send(frame(32));
+    assert.deepEqual((await quiet.next(isBinary)).binary, frame(32));
+    console.log('ok  echo fallback plays the Teams sound back into an untaken call');
+
+    // Send audio (hold): relayed to the extension, kept for a resumed call, reset for a fresh take.
+    const holder = await open('/operator');
+    holder.send(JSON.stringify({ type: 'hello', token: TOKEN }));
+    await holder.next(isType('ready'));
+    holder.send(JSON.stringify({ type: 'take', callId: 'call-0030-abcd' }));
+    assert.equal((await holder.next(isType('taken'))).held, false);
+    holder.send(JSON.stringify({ type: 'send-hold', held: true }));
+    assert.deepEqual(await quiet.next(isType('send-hold')), { type: 'send-hold', held: true });
+    holder.terminate(); // the app's network drops
+    await wait(100);
+    const holder2 = await open('/operator');
+    holder2.send(JSON.stringify({ type: 'hello', token: TOKEN, resume: 'call-0030-abcd', have: 0 }));
+    assert.equal((await holder2.next(isType('taken'))).held, true);
+    holder2.send(JSON.stringify({ type: 'release' }));
+    await holder2.next(isType('released'));
+    holder2.send(JSON.stringify({ type: 'take', callId: 'call-0030-abcd' }));
+    assert.equal((await holder2.next(isType('taken'))).held, false);
+    assert.deepEqual(await quiet.next(isType('send-hold')), { type: 'send-hold', held: false });
+    console.log('ok  Send audio hold reaches the extension, survives a reconnect, resets for a fresh take');
+    quiet.send(JSON.stringify({ type: 'end', reason: 'test done' }));
+    await holder2.next(isType('released'));
+    holder2.close();
+
+    tab.close();
+    assert.equal((await ear1.next(isType('teams-sound'))).live, false);
+    health2 = await (await fetch(`http://127.0.0.1:${PORT}/healthz`)).json();
+    assert.equal(health2.teamsSound.live, false);
+    ear1.close();
+    ear2.close();
+    console.log('ok  listeners are told when the Teams sound stops');
 
     // The extension's own bridge.js (Node has a global WebSocket, btoa and atob).
     require(path.join(__dirname, '..', '..', 'teams-auto-answer', 'bridge.js'));

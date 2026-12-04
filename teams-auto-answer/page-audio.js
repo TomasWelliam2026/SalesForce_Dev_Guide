@@ -1,14 +1,17 @@
 // Runs in the Teams page's own JavaScript world ("world": "MAIN") at document_start, so it can
 // see the RTCPeerConnections Teams creates. Until content.js says a call was answered it only
-// records which connections exist. Once a call's audio is flowing it:
-//   - reads the call's incoming audio with every voice exactly once (see createReceiver), resamples
-//     it to 16 kHz PCM and hands it to content.js
-//   - swaps the microphone track Teams sends for a track that plays the server's audio, on every
-//     connection of the call, including ones Teams adds mid-call
-// When the call or the bridge ends, Teams' own microphone track is put back.
-// Camera control (independent of the above, can start/stop at any point in the call): on
-// 'video-offer' it answers a WebRTC connection to the operator app and, once that connection's
-// camera track arrives, swaps it in as the call's outgoing video the same way — see startVideo().
+// records which connections exist. Once a call's audio is flowing it swaps the microphone track
+// Teams sends for a track that plays the server's audio (the operator's voice), on every connection
+// of the call, including ones Teams adds mid-call. When the call or the bridge ends, Teams' own
+// microphone track is put back.
+// The caller isn't read here: everything the Teams tab plays, the caller included, goes to the apps
+// through the tab capture (offscreen.js), wherever in the page Teams plays it. Only the call's incoming
+// audio packets are counted (call-gone detection, stall notes), and one incoming track clocks the
+// outgoing audio (see createClock).
+// Camera control (independent of the above, can start/stop at any point in the call): Teams' camera
+// request gets a relay video track (see relayVideo) that carries black frames, or the operator app's
+// camera once 'video-offer' has set up a WebRTC connection to the app — see startVideo(). Teams' own
+// self-view and its video sender both play that relay track.
 (() => {
   if (window.__tcaPageAudio || !window.RTCPeerConnection) return;
   window.__tcaPageAudio = true;
@@ -19,7 +22,7 @@
   const ARM_TIMEOUT_MS = 30000;  // after "answer", wait this long for call audio to appear
   const PREFER_NEW_MS = 3000;     // after "answer", prefer a connection that wasn't already up this long
   const RECENT_MS = 2000;         // a connection that came up this shortly before "answer" counts as new
-  const START_BUFFER_S = 0.25;   // playback jitter buffer for server audio (over two WAN hops, 80 ms was too thin and caused cutouts)
+  const START_BUFFER_S = 0.25;   // playout jitter buffer for server audio (over two WAN hops, 80 ms was too thin and caused cutouts)
   const CATCHUP_S = 0.6;         // more server audio waiting than this (after a hiccup or reconnect): leave out pauses to catch up
   const MAX_BACKLOG_S = 20;      // only beyond this much waiting is audio with speech in it dropped
   const QUIET_RMS = 0.004;       // a 20 ms frame quieter than this is a pause
@@ -63,7 +66,7 @@
   }
 
   /** Patches one window (this page or a helper frame): its connections, microphone/camera requests,
-   * senders and players all go through the bridge, and so do the frames it opens. */
+   * and senders all go through the bridge, and so do the frames it opens. */
   function instrument(win, where) {
     // A Proxy (not a wrapper function) so `class X extends RTCPeerConnection` still gets X's prototype.
     const PeerConnection = new Proxy(win.RTCPeerConnection, {
@@ -83,6 +86,18 @@
       return relayMedia(win, constraints, () => getUserMedia.call(this, constraints));
     };
 
+    // On a computer with no camera (or no microphone), Teams greys out its Camera (Mic) button and
+    // never asks for one: the app's camera could then neither show in Teams' self-view nor be turned
+    // on in Teams. So Teams is shown a "Safe Job camera" (and microphone) whenever there's no real one;
+    // asking for it gets the relay's track, like any other request (relayMedia).
+    const enumerateDevices = win.MediaDevices.prototype.enumerateDevices;
+    win.MediaDevices.prototype.enumerateDevices = function () {
+      return enumerateDevices.call(this).then((devices) => {
+        const missing = ['audioinput', 'videoinput'].filter(kind => !devices.some(d => d.kind === kind));
+        return missing.length ? [...devices, ...missing.map(relayDevice)] : devices;
+      });
+    };
+
     // While a sender carries server audio, Teams' own replaceTrack calls (mute, device switch) only
     // update the track we restore later, so they can't cut the server off mid-call.
     const replaceTrack = win.RTCRtpSender.prototype.replaceTrack;
@@ -100,21 +115,6 @@
       configurable: true,
       enumerable: true,
       get() { return bridge?.owns(this) ? bridge.originalOf(this) : trackGetter.call(this); },
-    });
-
-    // Every <audio>/<video> given a stream (Teams plays the call's audio through these, attached to the
-    // page or not), so the bridge can silence this computer's speakers; see silenceSpeakers().
-    const srcObject = Object.getOwnPropertyDescriptor(win.HTMLMediaElement.prototype, 'srcObject');
-    Object.defineProperty(win.HTMLMediaElement.prototype, 'srcObject', {
-      configurable: true,
-      enumerable: true,
-      get() { return srcObject.get.call(this); },
-      set(stream) {
-        srcObject.set.call(this, stream);
-        if (!stream || ownPlayers.has(this)) return;
-        players.add(this);
-        bridge?.silenceSpeakers();
-      },
     });
 
     watchFrames(win);
@@ -179,25 +179,80 @@
   //    then puts the server's audio on Teams' audio sender in its place (original logic), so the
   //    server's audio goes out unprocessed, past Teams' own microphone processing. The extension
   //    adds no processing of its own.
-  //  - Video: black placeholder frames, replaced on Teams' sender by the Call Bridge app's camera.
+  //  - Video: the relay video track (below): black frames, or the Call Bridge app's camera while it's
+  //    sent. Teams' self-view plays the track it was given, so it shows the app's camera wherever and
+  //    however Teams draws it, and Teams' own video sender sends the same picture.
   // Teams always gets an answer at once, so it always sets up sending audio and video.
-  const placeholderTracks = new Set();
 
-  function placeholderVideoTrack(video) {
-    const want = typeof video === 'object' ? video : {};
-    const pick = (v, d) => (typeof v === 'number' ? v : v?.ideal ?? v?.exact ?? v?.max ?? d);
-    const width = pick(want.width, 640), height = pick(want.height, 360);
-    const canvas = document.createElement('canvas');
-    canvas.width = width; canvas.height = height;
-    const g = canvas.getContext('2d');
-    const paint = () => { g.fillStyle = '#000'; g.fillRect(0, 0, width, height); };
-    paint();
-    const track = canvas.captureStream(pick(want.frameRate, 15)).getVideoTracks()[0];
-    const timer = setInterval(() => { // a canvas only emits frames when drawn
-      if (track.readyState === 'ended') { clearInterval(timer); placeholderTracks.delete(track); } else paint();
-    }, 200);
-    placeholderTracks.add(track);
+  /** A device for enumerateDevices() where the computer has none of that kind (see instrument). Shaped
+   * like an InputDeviceInfo, labelled so Teams lists it by name. */
+  function relayDevice(kind) {
+    const label = kind === 'videoinput' ? 'Safe Job camera' : 'Safe Job microphone';
+    const info = { deviceId: `safe-job-${kind}`, groupId: 'safe-job', kind, label };
+    return {
+      ...info,
+      toJSON: () => ({ ...info }),
+      getCapabilities: () => (kind === 'videoinput'
+        ? { deviceId: info.deviceId, groupId: info.groupId, width: { min: 1, max: 1280 }, height: { min: 1, max: 720 }, frameRate: { min: 1, max: 30 }, facingMode: ['user'], resizeMode: ['none'] }
+        : { deviceId: info.deviceId, groupId: info.groupId, channelCount: { min: 1, max: 1 }, sampleRate: { min: 48000, max: 48000 }, echoCancellation: [false], noiseSuppression: [false], autoGainControl: [false] }),
+    };
+  }
+
+  // ---- Relay video: Teams' camera is the operator app's camera ------------------------------------
+  // One generator; every camera request from Teams gets a clone of it. It writes black frames while no
+  // camera comes from the app, and the app camera's own frames while it does (feedRelayVideo).
+  const VIDEO_FPS = 15;
+  const relayClones = new Set(); // the clones handed to Teams, to find its self-view (see bridge's selfView)
+  let relay = null; // { generator, writer, black, feeding, timer, timestamp }
+
+  function relayVideo() {
+    if (relay && relay.generator.readyState === 'live') return relay;
+    if (!window.MediaStreamTrackGenerator || !window.VideoFrame) throw new Error('This browser cannot make a video track here.');
+    const generator = new MediaStreamTrackGenerator({ kind: 'video' });
+    const black = new OffscreenCanvas(640, 360);
+    const g = black.getContext('2d');
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, black.width, black.height);
+    const r = relay = { generator, writer: generator.writable.getWriter(), black, feeding: null, timer: null, timestamp: 0 };
+    // A track only carries the frames written to it: keep writing black until the app's camera takes over.
+    r.timer = setInterval(() => {
+      if (r.feeding) return;
+      if (generator.readyState === 'ended') { clearInterval(r.timer); return; }
+      writeRelayFrame(r, new VideoFrame(black, { timestamp: r.timestamp += 1e6 / VIDEO_FPS }));
+    }, 1000 / VIDEO_FPS);
+    return r;
+  }
+
+  /** Writes one frame into the relay track, or drops it while the track is busy (never queues video). */
+  function writeRelayFrame(r, frame) {
+    if (r.writer.desiredSize !== null && r.writer.desiredSize <= 0) { frame.close(); return; }
+    r.writer.write(frame).catch(() => frame.close());
+  }
+
+  function relayVideoTrack() {
+    const track = relayVideo().generator.clone();
+    relayClones.add(track);
+    track.addEventListener('ended', () => relayClones.delete(track), { once: true });
     return track;
+  }
+
+  /** From now on the relay track carries `track`'s frames (the app's camera); null goes back to black. */
+  function feedRelayVideo(track) {
+    const r = relayVideo();
+    r.feeding?.reader.cancel().catch(() => {});
+    r.feeding = null;
+    if (!track) return;
+    const feed = r.feeding = { reader: new MediaStreamTrackProcessor({ track }).readable.getReader() };
+    (async () => {
+      for (;;) {
+        let chunk;
+        try { chunk = await feed.reader.read(); } catch { break; }
+        if (chunk.done) break;
+        if (r.feeding !== feed) { chunk.value.close(); break; }
+        writeRelayFrame(r, chunk.value);
+      }
+      if (r.feeding === feed) r.feeding = null; // the app's camera ended: black again
+    })();
   }
 
   let hub = null; // { ctx, input, dest } once Teams first asks for a microphone
@@ -236,15 +291,12 @@
     try {
       const tracks = [];
       if (audio) tracks.push(relayAudioTrack());
-      if (video) tracks.push(placeholderVideoTrack(video));
+      if (video) tracks.push(relayVideoTrack());
       return win.Promise.resolve(new win.MediaStream(tracks));
     } catch (err) {
       return win.Promise.reject(err);
     }
   }
-
-  const players = new Set();        // Teams' <audio>/<video> elements given a stream (see instrument)
-  const ownPlayers = new WeakSet(); // the receiver's own muted elements
 
   instrument(window, 'the page');
 
@@ -317,13 +369,15 @@
 
   // ---- The bridge: one answered call ------------------------------------------------------
 
-  const STALL_REPORT_MS = 2000; // the caller's audio stopped this long with the call still on: report it (checkStall)
   const VOICE_REPORT_MS = 1000; // how often the "Your voice" indicator is updated (reportVoice)
+  // No incoming audio packets for this long, call still on: note it in the server log. Not sooner:
+  // Teams (consumer at least) sends no packets at all while the caller is silent.
+  const STALL_NOTE_S = 10;
 
-  /** Incoming audio packets and decoded samples so far, per connection (getStats). */
-  async function inboundAudio() {
+  /** Incoming audio packets and decoded samples so far, per connection of `list` (getStats). */
+  async function inboundAudio(list) {
     const counts = new Map();
-    await Promise.all([...pcs].map(async (pc) => {
+    await Promise.all(list.map(async (pc) => {
       try {
         let packets = 0;
         let samples = 0;
@@ -340,7 +394,7 @@
     return counts;
   }
 
-  /** For a stall report: the audio the far end last agreed to send on `pc` (direction, stream ids). */
+  /** For a stall note: the audio the far end last agreed to send on `pc` (direction, stream ids). */
   function farEndAudio(pc) {
     const sdp = pc.currentRemoteDescription?.sdp;
     if (!sdp) return 'nothing agreed yet';
@@ -352,7 +406,7 @@
     }).join(', ') || 'no audio';
   }
 
-  /** For a stall report: this page's frames, and whether connections made in them can be seen. */
+  /** For a stall note: this page's frames, and whether connections made in them can be seen. */
   function describeFrames() {
     const list = [...document.querySelectorAll('iframe')].map((el) => {
       let place;
@@ -374,22 +428,52 @@
     return list.length ? `${list.length} (${list.slice(0, 8).join('; ')}${list.length > 8 ? '; ...' : ''})` : 'none';
   }
 
+  /**
+   * Ticks the outgoing audio from one of the call's incoming audio tracks. Chrome delivers a remote
+   * track's audio every 10-20 ms whether or not the tab is in front, unlike timers, which it slows to
+   * once a second in a background tab (the Teams tab while someone works in Outlook, say). Only the
+   * pacing is used, not the audio. A muted player keeps Chrome decoding the track even when Teams
+   * stops playing it. `offer` is called with every incoming track: the clock moves to another one only
+   * when its own track has ended or stopped delivering.
+   */
+  const CLOCK_STALE_MS = 500;
+  function createClock(tick) {
+    let current = null; // { track, reader, el, lastAt }
+
+    function drop() {
+      if (!current) return;
+      current.reader.cancel().catch(() => {});
+      current.el.srcObject = null;
+      current = null;
+    }
+
+    function offer(track) {
+      if (track.readyState !== 'live' || current?.track === track) return;
+      if (current && current.track.readyState === 'live' && performance.now() - current.lastAt < CLOCK_STALE_MS) return;
+      drop();
+      const el = new Audio();
+      el.muted = true;
+      el.srcObject = new MediaStream([track]);
+      el.play().catch(() => {});
+      const c = current = { track, el, lastAt: performance.now(), reader: new MediaStreamTrackProcessor({ track }).readable.getReader() };
+      (async () => {
+        for (;;) {
+          let chunk;
+          try { chunk = await c.reader.read(); } catch { break; }
+          if (chunk.done) break;
+          chunk.value.close();
+          c.lastAt = performance.now();
+          tick();
+        }
+      })();
+    }
+
+    return { offer, close: drop };
+  }
+
   function createBridge(callId, ignore) {
     const engine = trackEngine();
-    const toFrames = framer((pcm) => post({ type: 'audio', pcm }, [pcm]));
-    // The incoming audio also clocks the outgoing (see trackEngine).
-    const receiver = createReceiver((samples) => {
-      if (stalledSince) {
-        post({ type: 'note', message: `The caller's audio came back after ${((Date.now() - lastAudioAt) / 1000).toFixed(1)} s.` });
-        stalledSince = 0;
-      }
-      lastAudioAt = Date.now();
-      toFrames(samples);
-      engine.tick();
-    }, (message) => post({ type: 'note', message }));
-    let lastAudioAt = Date.now();
-    let tracksSeen = 0; // caller audio tracks read so far: every one after the first gets a note in the log
-    let stalledSince = 0; // set while the caller's audio has stopped arriving (see checkStall)
+    const clock = createClock(() => engine.tick());
     const injected = new Map(); // sender -> original track
     const peers = new Set();
     const receiving = new Map(); // pc -> whether its audio was last negotiated to come in (see noteReceiving)
@@ -397,11 +481,15 @@
     const watch = setInterval(checkEnded, 1000);
     const voiceTimer = setInterval(reportVoice, VOICE_REPORT_MS);
     let lastPacketsSent = null;
+    const lastPacketsIn = new Map(); // pc -> incoming audio packets at the last report
+    let silentFor = 0; // seconds in a row without incoming audio packets
+    let held = false;  // the app holds its audio (its Send audio switch): shown, not enforced, here
 
     /**
      * Once a second, for the extension's "Your voice" indicator: how much of the app's voice arrived,
      * how much went into the call's outgoing track (not while muted) and how loud, whether that track
-     * is on the call's audio sender, and how many audio packets that sender actually sent to the caller.
+     * is on the call's audio sender, how many audio packets that sender actually sent to the caller, and
+     * how many audio packets came in from the caller (inPackets, for content.js's call-gone check).
      */
     async function reportVoice() {
       const s = engine.takeStats();
@@ -414,14 +502,58 @@
       }));
       const packetsPerS = lastPacketsSent === null || !senders.length ? null : packets - lastPacketsSent;
       lastPacketsSent = senders.length ? packets : null;
+      const inbound = await inboundAudio([...peers]);
+      let inPackets = 0;
+      for (const [pc, { packets: n }] of inbound) {
+        if (lastPacketsIn.has(pc)) inPackets += Math.max(0, n - lastPacketsIn.get(pc));
+      }
+      const firstReport = !lastPacketsIn.size;
+      lastPacketsIn.clear();
+      for (const [pc, { packets: n }] of inbound) lastPacketsIn.set(pc, n);
+      if (stopped) return;
+      if (!firstReport) noteStall(inPackets, inbound);
       post({
-        type: 'voice', callId, received: s.received, sent: s.sent, muted: engine.muted, onCall: senders.length > 0,
+        type: 'voice', callId, received: s.received, sent: s.sent, muted: engine.muted, held, onCall: senders.length > 0,
         packets: packetsPerS, levelDb: s.peak > 0 ? Math.round(20 * Math.log10(s.peak)) : null,
+        inPackets: firstReport ? null : inPackets,
+      });
+    }
+
+    /**
+     * The call goes on but no audio packets come in from the caller: write down, for the server's log,
+     * what the call's connections look like at that moment, and when packets come back. (The caller's
+     * audio itself reaches the apps through the tab capture, which doesn't depend on these connections.)
+     */
+    function noteStall(inPackets, inbound) {
+      if (inPackets > 0) {
+        if (silentFor >= STALL_NOTE_S) post({ type: 'note', message: `Audio packets from the caller came back after ${silentFor} s.` });
+        silentFor = 0;
+        return;
+      }
+      if (++silentFor !== STALL_NOTE_S) return;
+      const connections = [...pcs].map((pc) => {
+        const role = peers.has(pc) ? 'bridged' : ignore.has(pc) ? 'other call' : 'not bridged';
+        const dirs = audioDirections(pc).map(d => d || 'not negotiated').join(', ') || 'none';
+        const tracks = pc.getReceivers().map(r => r.track).filter(t => t?.kind === 'audio')
+          .map(t => `${t.readyState}${t.muted ? ' muted' : ''}${t.enabled ? '' : ' disabled'}`).join(', ') || 'none';
+        const stats = inbound.get(pc);
+        return `#${pcNumber.get(pc)} ${role} ${pc.connectionState}/${pc.iceConnectionState} in ${madeIn.get(pc)}, `
+          + `audio ${dirs}, far end's audio ${farEndAudio(pc)}, audio tracks [${tracks}], `
+          + `${stats ? `${stats.packets} packets in so far, receiving ssrc ${stats.ssrcs.join('/') || 'none'}` : 'no stats'}`;
+      });
+      const teamsPlayers = [...document.querySelectorAll('audio, video')]
+        .filter(el => el.srcObject?.getAudioTracks?.().length)
+        .map(el => `${el.paused ? 'paused' : 'playing'} vol ${el.volume}${el.muted ? ' muted' : ''}`);
+      post({
+        type: 'note',
+        message: `No audio packets from the caller for ${STALL_NOTE_S} s, call still on. Page ${document.visibilityState}`
+          + `${document.hasFocus() ? ' focused' : ''}. Connections: ${connections.join('; ') || 'none'}. `
+          + `Teams players: ${teamsPlayers.join(', ') || 'none'}. Frames: ${describeFrames()}.`,
       });
     }
 
     /** Swaps `transceiver`'s outgoing track for `outTrack` (defaults to the audio engine's). Kind-agnostic:
-     * also used for the operator's camera (see startVideo below), which just passes a video track.
+     * also used for the operator's camera (see applyVideo below), which passes the relay video track.
      * `settled`: the connection is up, so its direction may be changed (not while Teams is negotiating it). */
     function inject(transceiver, outTrack = engine.outTrack, settled = true) {
       const sender = transceiver.sender;
@@ -436,8 +568,10 @@
     }
 
     // ---- Camera control: the operator's camera, received over a separate WebRTC connection to the
-    // operator app (signaled through content.js/the server), injected into the call the same way as
-    // the mic-bridge audio above. Independent of audio: can start or stop at any point in the call.
+    // operator app (signaled through content.js/the server). Its frames go into the relay video track
+    // (feedRelayVideo), which Teams already has as its camera: Teams' self-view shows it, and every
+    // connection of the call sends it (also injected here, so a call that never negotiated video, or
+    // whose sender carries something else, still sends it). Can start or stop at any point in the call.
     let vpc = null;              // RTCPeerConnection to the operator app, receiving its camera only
     let operatorVideoTrack = null;
     const videoTransceivers = new Map(); // sender -> { transceiver, originalDirection }, so stopVideo() reverts only these
@@ -450,12 +584,13 @@
       post({ type: 'video-state', active });
     }
 
-    // ---- Self view: this computer's Teams shows what the caller sees -----------------------------
-    // Teams' own preview of "you" plays the local camera, so while the operator's camera goes out
-    // instead it would show something the caller never sees. Each such <video> is pointed at the
-    // operator's track for as long as it's sent, unmirrored like the caller's view, and given back
-    // to Teams afterwards. Checked on a timer too, since Teams re-renders it (layout or view changes).
-    const selfViews = new Map(); // <video> -> { original, ours, transform, priority }
+    // ---- Self view: unmirrored, like the caller sees it -------------------------------------------
+    // Teams mirrors its preview of "you"; while the operator's camera is sent, each <video> that plays
+    // it is shown unmirrored, as the caller sees it, and given its style back afterwards. That's a video
+    // playing the relay track itself (1:1 calls), or Teams' own processed copy of it (meetings, found
+    // live 2026-12-05): any video that plays no track coming from the call, i.e. not other people.
+    // Checked on a timer, since Teams re-renders it (layout or view changes).
+    const selfViews = new Map(); // <video> -> { transform, priority }
     let selfViewTimer = null;
 
     function remoteTracks() {
@@ -466,48 +601,55 @@
       return tracks;
     }
 
-    function showSelfView() {
+    function unmirrorSelfViews() {
       if (!operatorVideoTrack) return;
       const remote = remoteTracks();
       for (const v of document.querySelectorAll('video')) {
-        const entry = selfViews.get(v);
-        if (entry && v.srcObject === entry.ours) continue;
         const tracks = v.srcObject?.getVideoTracks?.() || [];
-        // Only Teams' local preview: a video with no track that comes from the call (other people).
-        if (!tracks.length || tracks.some(t => remote.has(t) || t === operatorVideoTrack)) continue;
-        const ours = new MediaStream([operatorVideoTrack]);
-        selfViews.set(v, {
-          original: v.srcObject, // Teams' own (or a newer one it set since)
-          ours,
-          transform: entry ? entry.transform : v.style.getPropertyValue('transform'),
-          priority: entry ? entry.priority : v.style.getPropertyPriority('transform'),
-        });
-        v.srcObject = ours;
-        v.style.setProperty('transform', 'none', 'important'); // Teams mirrors its preview; the caller sees it unmirrored
-        v.play().catch(() => {});
+        const local = tracks.length && tracks.every(t => !remote.has(t) && t !== operatorVideoTrack);
+        if (!tracks.some(t => relayClones.has(t)) && !local) continue;
+        if (!selfViews.has(v)) selfViews.set(v, { transform: v.style.getPropertyValue('transform'), priority: v.style.getPropertyPriority('transform') });
+        if (v.style.getPropertyValue('transform') !== 'none') v.style.setProperty('transform', 'none', 'important');
       }
+    }
+
+    /** Once per camera start, for the server log: every video here, whose it is, and how it's mirrored
+     * (on the video, or on the nearest element around it that's transformed). */
+    function describeSelfViews() {
+      if (!operatorVideoTrack) return;
+      const remote = remoteTracks();
+      const videos = [...document.querySelectorAll('video')].map((v) => {
+        const tracks = v.srcObject?.getVideoTracks?.() || [];
+        const whose = !tracks.length ? 'no video' : tracks.some(t => relayClones.has(t)) ? 'relay track'
+          : tracks.some(t => remote.has(t)) ? 'other people' : 'local copy';
+        let around = v.parentElement;
+        for (let i = 0; around && i < 6 && getComputedStyle(around).transform === 'none'; i++) around = around.parentElement;
+        const outer = around && getComputedStyle(around).transform !== 'none' ? `, ${around.tagName.toLowerCase()} around it ${getComputedStyle(around).transform}` : '';
+        return `${whose}: ${getComputedStyle(v).transform}${selfViews.has(v) ? ' (unmirrored here)' : ''}${outer}`;
+      });
+      post({ type: 'note', message: `Camera: self-view check, ${videos.length} video(s): ${videos.join('; ') || 'none'}.` });
     }
 
     function restoreSelfViews() {
       clearInterval(selfViewTimer);
       selfViewTimer = null;
-      for (const [v, { original, ours, transform, priority }] of selfViews) {
-        if (v.srcObject === ours) v.srcObject = original;
+      for (const [v, { transform, priority }] of selfViews) {
         if (transform) v.style.setProperty('transform', transform, priority);
         else v.style.removeProperty('transform');
-        if (v.srcObject) v.play().catch(() => {});
       }
       selfViews.clear();
     }
 
     function applyVideo() {
       if (!operatorVideoTrack) return;
-      showSelfView();
-      selfViewTimer ??= setInterval(showSelfView, 500);
+      unmirrorSelfViews();
+      if (!selfViewTimer) setTimeout(describeSelfViews, 5000); // once Teams has shown its camera
+      selfViewTimer ??= setInterval(unmirrorSelfViews, 500);
+      const out = relayVideo().generator;
       for (const pc of peers) {
         const t = videoTransceiver(pc) || pc.addTransceiver('video', { direction: 'sendrecv' });
         if (!videoTransceivers.has(t.sender)) videoTransceivers.set(t.sender, { transceiver: t, originalDirection: t.direction });
-        inject(t, operatorVideoTrack);
+        inject(t, out);
       }
       reportVideoState();
     }
@@ -515,7 +657,16 @@
     async function startVideo(sdp) {
       if (vpc) stopVideo('Replaced by a new camera offer.');
       vpc = new NativePC({ iceServers: options.iceServers || [] });
-      vpc.ontrack = (e) => { if (e.track.kind === 'video') { operatorVideoTrack = e.track; applyVideo(); } };
+      vpc.ontrack = (e) => {
+        if (e.track.kind !== 'video') return;
+        operatorVideoTrack = e.track;
+        try {
+          feedRelayVideo(e.track);
+        } catch (err) {
+          post({ type: 'note', message: `Could not show the camera in Teams: ${err.message}` });
+        }
+        applyVideo();
+      };
       // RTCIceCandidate itself doesn't survive postMessage to content.js (isolated world); its plain
       // JSON shape does, and addIceCandidate() accepts that shape just as well.
       vpc.onicecandidate = (e) => post({ type: 'video-ice', candidate: e.candidate ? e.candidate.toJSON() : null });
@@ -538,58 +689,33 @@
       vpc?.close();
       vpc = null;
       operatorVideoTrack = null;
+      if (relay) feedRelayVideo(null); // black again
       restoreSelfViews();
       // A null track alone leaves the far end showing a frozen last frame (no "track ended" signal
       // reaches it): also put the transceiver's direction back so the m-line actually goes inactive.
       for (const [sender, { transceiver, originalDirection }] of videoTransceivers) {
         nativeReplaceTrack.call(sender, injected.get(sender) ?? null).catch(() => {});
-        if (transceiver.direction !== originalDirection) transceiver.direction = originalDirection;
+        // Throws once Teams has stopped the transceiver (the call was left with the camera on).
+        try { if (transceiver.direction !== originalDirection) transceiver.direction = originalDirection; } catch { /* stopped */ }
       }
       videoTransceivers.clear();
       reportVideoState();
       if (reason) post({ type: 'note', message: `Camera: ${reason}` });
     }
 
-    // ---- Speakers: the caller is heard in the Call Bridge app, not here --------------------------
-    // Otherwise this computer plays the caller too, and anyone near both hears every word twice.
-    // Only the volume of Teams' players goes to 0: they keep playing, so Chrome keeps delivering the
-    // call's audio to the receiver (muting the whole tab stops that after a few seconds). Checked on
-    // every sync too, in case Teams sets a volume itself; put back when the bridge stops.
-    const silenced = new Map(); // element -> its volume before
-
-    function silenceSpeakers() {
-      if (stopped) return;
-      for (const el of new Set([...players, ...document.querySelectorAll('audio, video')])) {
-        const stream = el.srcObject;
-        if (!stream) { players.delete(el); continue; }
-        if (ownPlayers.has(el) || !stream.getAudioTracks?.().length) continue;
-        if (!silenced.has(el)) silenced.set(el, el.volume);
-        if (el.volume !== 0) el.volume = 0;
-      }
-    }
-
-    function restoreSpeakers() {
-      for (const [el, volume] of silenced) if (el.volume === 0) el.volume = volume;
-      silenced.clear();
-    }
-
     /** Picks up the call's connections, including ones Teams adds mid-call (moving to another media
-     * server, renegotiation): their incoming audio is read and their microphone replaced right away. */
+     * server, renegotiation): their microphone is replaced right away, and their incoming audio can
+     * clock the outgoing. */
     function sync() {
       if (stopped) return;
-      silenceSpeakers();
       for (const pc of audioPeers()) {
         if (ignore.has(pc)) continue;
         if (!peers.has(pc) && peers.size) post({ type: 'note', message: `Teams added connection #${pcNumber.get(pc)} to the call, made in ${madeIn.get(pc)}.` });
         noteReceiving(pc);
         peers.add(pc);
-        for (const t of remoteAudio(pc)) {
-          if (!receiver.add(t) || !tracksSeen++) continue;
-          post({ type: 'note', message: `Connection #${pcNumber.get(pc)} brought in another audio track; reading ${receiver.size} of the caller's tracks (${remoteAudio(pc).length} on this connection). Ones that carry the same audio are played once, the rest are mixed.` });
-        }
+        remoteAudio(pc).forEach(t => clock.offer(t));
         audioSenders(pc).forEach(t => inject(t, engine.outTrack, isConnected(pc)));
       }
-      receiver.prune(); // closing a connection ends its tracks without an 'ended' event
       applyVideo(); // a newly-synced peer (or a late Teams video transceiver) also gets the camera
     }
 
@@ -614,53 +740,6 @@
       // A connection Teams created but never started ("new") doesn't keep the call alive.
       if (![...peers].some(pc => pc.connectionState !== 'new')) return stop('Call ended.');
       sync();
-      checkStall();
-    }
-
-    /**
-     * The call goes on but the caller's audio stopped reaching the bridge: write down, for the server's
-     * log, what the call's audio looks like at that moment. Whether network packets still arrive tells
-     * Teams/the network (they don't) apart from this browser not handing them on (they do).
-     */
-    async function checkStall() {
-      if (stalledSince || Date.now() - lastAudioAt < STALL_REPORT_MS) return;
-      stalledSince = Date.now();
-      const before = await inboundAudio();
-      await new Promise((r) => setTimeout(r, 1000));
-      const after = await inboundAudio();
-      const revived = [];
-      const connections = [...pcs].map((pc) => {
-        const role = peers.has(pc) ? 'bridged' : ignore.has(pc) ? 'other call' : 'not bridged';
-        const dirs = audioDirections(pc).map(d => d || 'not negotiated').join(', ') || 'none';
-        const tracks = pc.getReceivers().map(r => r.track).filter(t => t?.kind === 'audio')
-          .map(t => `${t.readyState}${t.muted ? ' muted' : ''}${t.enabled ? '' : ' disabled'}`).join(', ') || 'none';
-        const a = before.get(pc);
-        const b = after.get(pc);
-        const rtp = a && b
-          ? `${b.packets - a.packets} packets/s, ${b.samples - a.samples} samples/s, receiving ssrc ${b.ssrcs.join('/') || 'none'}`
-          : 'no stats';
-        // Packets keep arriving but nothing gets decoded: Chrome's own audio pipeline for this track
-        // has stalled (seen with a Teams call embedded in another site, e.g. outlook.office.com),
-        // not a caller on mute (which still decodes silence) or a connection problem (dirs/rtp above
-        // would show that instead). Recreating this track's reader and player often unsticks it.
-        if (role === 'bridged' && a && b && b.packets > a.packets && b.samples === a.samples) {
-          const track = pc.getReceivers().map(r => r.track).find(t => t?.kind === 'audio' && t.readyState === 'live');
-          if (track && receiver.revive(track)) revived.push(`#${pcNumber.get(pc)}`);
-        }
-        return `#${pcNumber.get(pc)} ${role} ${pc.connectionState}/${pc.iceConnectionState} in ${madeIn.get(pc)}, `
-          + `audio ${dirs}, far end's audio ${farEndAudio(pc)}, audio tracks [${tracks}], ${rtp}`;
-      });
-      const teamsPlayers = [...new Set([...players, ...document.querySelectorAll('audio, video')])]
-        .filter(el => !ownPlayers.has(el) && el.srcObject?.getAudioTracks?.().length)
-        .map(el => `${el.paused ? 'paused' : 'playing'} vol ${el.volume}${el.muted ? ' muted' : ''}`);
-      if (!stalledSince) return; // came back meanwhile
-      post({
-        type: 'note',
-        message: `No audio from the caller for ${STALL_REPORT_MS / 1000} s, call still on. Page ${document.visibilityState}`
-          + `${document.hasFocus() ? ' focused' : ''}. Connections: ${connections.join('; ') || 'none'}. `
-          + `Teams players: ${teamsPlayers.join(', ') || 'none'}. Frames: ${describeFrames()}. Reading: ${receiver.describe()}.`
-          + `${revived.length ? ` Chrome had stopped decoding ${revived.join(', ')} (packets kept arriving): recreated its player.` : ''}`,
-      });
     }
 
     let stopped = false;
@@ -670,14 +749,18 @@
       clearInterval(watch);
       clearInterval(voiceTimer);
       if (bridge === self) bridge = null;
-      restoreSpeakers();
-      stopVideo();
-      for (const [sender, original] of injected) {
-        nativeReplaceTrack.call(sender, original).catch(() => {}); // fails harmlessly if the call is gone
+      // Whatever goes wrong tidying up, content.js must hear that the bridge stopped: otherwise it
+      // keeps the call's link to the server open after the call (seen live on 2026-12-05).
+      try {
+        stopVideo();
+        for (const [sender, original] of injected) {
+          nativeReplaceTrack.call(sender, original).catch(() => {}); // fails harmlessly if the call is gone
+        }
+        clock.close();
+        engine.close();
+      } finally {
+        post({ type: 'stopped', callId, reason, seconds: Math.round((Date.now() - startedAt) / 1000) });
       }
-      receiver.close();
-      engine.close();
-      post({ type: 'stopped', callId, reason, seconds: Math.round((Date.now() - startedAt) / 1000) });
     }
 
     const self = {
@@ -685,313 +768,16 @@
       sync,
       play: (pcm) => engine.play(pcm),
       setMuted: (muted) => engine.setMuted(muted),
+      setHeld: (value) => { held = value; },
       stop,
       startVideo,
       videoIce,
       stopVideo: () => stopVideo('Stopped from the app.'),
-      silenceSpeakers,
       owns: (sender) => injected.has(sender),
       originalOf: (sender) => injected.get(sender) ?? null,
       setOriginal: (sender, track) => injected.set(sender, track),
     };
     return self;
-  }
-
-  // ---- Incoming: the call's audio, every voice exactly once ----------------------------------
-  // Teams can carry the same audio on two connections at once: when it moves a call to another media
-  // server (a call turning into a meeting, a network change) it brings the new connection up before
-  // it closes the old one. Mixing both would play every word twice, slightly out of step; dropping
-  // one too early would lose audio. So every incoming track is read, and its loudness pattern is
-  // compared with the others': tracks that carry the same audio are copies, and only one copy is
-  // played — the newest, switched to at a pause. Tracks that carry different audio are all mixed. If
-  // the copy being played stalls or ends, another copy takes over at once.
-  const STALL_MS = 150;          // a track that delivered nothing for this long has stalled
-  const HISTORY = 150;           // loudness kept per track: 150 x 20 ms = 3 s
-  const MIN_COMPARE = 50;        // a track needs 1 s of loudness history before it's compared
-  const MAX_LAG = 50;            // copies may be up to 50 x 20 ms = 1 s apart (300 ms let a later copy through: the caller heard twice)
-  const NEAR_LAG = 15;           // copies up to 300 ms apart are merged at the first match ...
-  const CONFIRM = 15;            // ... further apart only after this many matches in a row at that lag (3 s of
-                                 // new audio): over a 1 s range, two different voices can match by chance once
-  const MIN_OVERLAP = 40;
-  const SAME_AUDIO = 0.9;        // loudness patterns this alike (correlation) are copies of one audio
-  const ALIKE_NOTE = 0.75;       // two tracks both being played that are this alike get a note in the log (different voices reach ~0.65)
-  const MIN_SPREAD = 0.25;       // a pattern flatter than this (log10 loudness) has no speech to compare
-  const COMPARE_EVERY = 10;      // frames (200 ms)
-  const SPEECH_RMS = 0.02;
-  const MAX_SWITCH_WAIT_MS = 4000; // switch to the newer copy at a pause, or after this long anyway
-  const MAX_QUEUE = 25 * FRAME;  // a track can't run more than 0.5 s ahead of the others
-
-  function createReceiver(emit, note) {
-    if (!window.MediaStreamTrackProcessor) {
-      throw new Error('This browser cannot read call audio here. Use a current version of Chrome or Edge.');
-    }
-    const sources = new Map(); // MediaStreamTrack -> source (see add)
-    const playing = new Map(); // group -> the source being played for that group of copies
-    const pending = new Map(); // group -> { to, since }: a newer copy waiting for a pause to take over
-    const noted = new Set();   // "n/n" pairs of tracks already reported as alike but both played
-    const candidates = new Map(); // "n/n" -> { lag, hits }: tracks far apart that matched, not yet confirmed
-    let order = 0;
-    let frames = 0;
-
-    /** Starts reading a track; true if it wasn't being read already. */
-    function add(track) {
-      if (sources.has(track) || track.readyState !== 'live') return false;
-      // Keeps Chrome decoding the track even after Teams stops playing it (an old connection),
-      // so a copy never goes silent before the switch to the next one.
-      const el = new Audio();
-      ownPlayers.add(el);
-      el.muted = true;
-      el.srcObject = new MediaStream([track]);
-      el.play().catch(() => {});
-      const s = {
-        track, el, n: ++order, group: order,
-        reader: new MediaStreamTrackProcessor({ track }).readable.getReader(),
-        queue: [],       // 16 kHz samples not yet played
-        env: [],         // loudness (RMS) per 20 ms, newest last
-        sq: 0, sqN: 0,   // the 20 ms of loudness being measured
-        lastData: 0,
-        speech: 0,       // frames in a row this unplayed copy had speech the played one didn't
-        ahead: 0,        // frames this copy is ahead of the first copy in its group
-      };
-      sources.set(track, s);
-      track.addEventListener('ended', () => drop(track), { once: true });
-      read(s);
-      return true;
-    }
-
-    function drop(track) {
-      const s = sources.get(track);
-      if (!s) return;
-      sources.delete(track);
-      s.reader.cancel().catch(() => {});
-      s.el.srcObject = null;
-      if (playing.get(s.group) === s) playing.delete(s.group);
-    }
-
-    async function read(s) {
-      const filters = [];
-      let resample = null;
-      let rate = 0;
-      for (;;) {
-        let chunk;
-        try { chunk = await s.reader.read(); } catch { break; }
-        if (chunk.done) break;
-        const data = chunk.value;
-        try {
-          if (data.sampleRate !== rate) {
-            rate = data.sampleRate;
-            resample = resampler(rate);
-            filters.length = 0;
-            filters.push(lowpass(rate, 7000), lowpass(rate, 7000));
-          }
-          const n = data.numberOfFrames;
-          const mono = new Float32Array(n);
-          const plane = new Float32Array(n);
-          for (let c = 0; c < data.numberOfChannels; c++) {
-            data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
-            for (let i = 0; i < n; i++) mono[i] += plane[i] / data.numberOfChannels;
-          }
-          for (const f of filters) f(mono);
-          for (const v of resample(mono)) {
-            s.queue.push(v);
-            s.sq += v * v;
-            if (++s.sqN === FRAME) {
-              s.env.push(Math.sqrt(s.sq / FRAME));
-              if (s.env.length > HISTORY) s.env.shift();
-              s.sq = s.sqN = 0;
-            }
-          }
-          s.lastData = performance.now();
-        } finally {
-          data.close();
-        }
-        if (sources.get(s.track) === s) pump();
-      }
-    }
-
-    const live = (s, now) => now - s.lastData < STALL_MS;
-    const newest = (list) => list.reduce((a, b) => (b.n > a.n ? b : a));
-
-    /** Loudness of the next `FRAME` samples a source would play. */
-    function nextRms(s) {
-      const n = Math.min(FRAME, s.queue.length);
-      let sum = 0;
-      for (let i = 0; i < n; i++) sum += s.queue[i] * s.queue[i];
-      return n ? Math.sqrt(sum / n) : 0;
-    }
-
-    /** One source per group of copies: the one already playing, or the newest once there's a pause. */
-    function choose(now) {
-      const groups = new Map();
-      for (const s of sources.values()) {
-        if (!groups.has(s.group)) groups.set(s.group, []);
-        groups.get(s.group).push(s);
-      }
-      const chosen = [];
-      for (const [group, members] of groups) {
-        const flowing = members.filter(s => live(s, now));
-        if (!flowing.length) { playing.delete(group); continue; }
-        let current = playing.get(group);
-        const best = newest(flowing);
-        if (!current || !flowing.includes(current)) {
-          if (current) note('The connection being played stopped delivering audio; carried on with another copy of it.');
-          current = best;
-          pending.delete(group);
-        } else if (best !== current) {
-          let p = pending.get(group);
-          if (p?.to !== best) pending.set(group, p = { to: best, since: now });
-          const pause = nextRms(current) < QUIET_RMS && nextRms(best) < QUIET_RMS;
-          if (pause || now - p.since > MAX_SWITCH_WAIT_MS) {
-            note(`Teams moved the call's audio to a newer connection; switched to it ${pause ? 'during a pause' : 'after 4 s without a pause'}.`);
-            current = best;
-            pending.delete(group);
-          }
-        } else {
-          pending.delete(group);
-        }
-        playing.set(group, current);
-        chosen.push(current);
-      }
-      return chosen;
-    }
-
-    /** Mixes and emits 20 ms frames while every source being played has one ready. */
-    function pump() {
-      for (;;) {
-        const now = performance.now();
-        const chosen = choose(now);
-        if (!chosen.length || chosen.some(s => s.queue.length < FRAME)) break;
-        const out = new Float32Array(FRAME);
-        for (const s of chosen) for (let i = 0; i < FRAME; i++) out[i] += s.queue[i];
-        for (const s of sources.values()) {
-          if (!chosen.includes(s)) checkStillCopy(s, now);
-          s.queue.splice(0, Math.min(FRAME, s.queue.length)); // copies not played keep pace, so a switch picks up in step
-        }
-        emit(out);
-        if (++frames % COMPARE_EVERY === 0) compare(now);
-      }
-      for (const s of sources.values()) if (s.queue.length > MAX_QUEUE) s.queue.splice(0, s.queue.length - MAX_QUEUE);
-    }
-
-    /** Safety net: an unplayed "copy" with speech while the played one has none isn't a copy. Play it too. */
-    function checkStillCopy(s, now) {
-      const played = playing.get(s.group);
-      if (!played || played === s || !live(s, now)) return;
-      // The same moment in both: a copy ahead by d frames said d frames ago what the played one says now.
-      const d = s.ahead - played.ahead;
-      const said = s.env[s.env.length - 1 - Math.max(0, d)];
-      const at = played.env.length - 1 - Math.max(0, -d);
-      if (said === undefined || at < 0) return;
-      const around = played.env.slice(Math.max(0, at - NEAR_LAG), at + NEAR_LAG + 1);
-      s.speech = said > SPEECH_RMS && Math.max(0, ...around) < QUIET_RMS * 2 ? s.speech + 1 : 0;
-      if (s.speech < 3) return;
-      s.group = ++order;
-      s.ahead = 0;
-      s.speech = 0;
-      note('Two connections that seemed to carry the same audio differ after all: playing both.');
-    }
-
-    /** Finds tracks that carry the same audio and makes them one group of copies. */
-    function compare(now) {
-      const ready = [...sources.values()].filter(s => live(s, now) && s.env.length >= MIN_COMPARE);
-      for (let i = 0; i < ready.length; i++) {
-        for (let j = i + 1; j < ready.length; j++) {
-          const a = ready[i];
-          const b = ready[j];
-          if (a.group === b.group) continue;
-          const m = similarity(a.env, b.env);
-          const key = `${a.n}/${b.n}`;
-          if (m && m.corr >= ALIKE_NOTE && m.corr < SAME_AUDIO && !noted.has(key)) {
-            noted.add(key);
-            note(`Playing two of the caller's audio tracks together that sound alike (match ${m.corr.toFixed(2)}, ${Math.abs(m.lag) * 20} ms apart): if the caller was heard twice, this is why.`);
-          }
-          if (!m || m.corr < SAME_AUDIO) { candidates.delete(key); continue; }
-          if (Math.abs(m.lag) > NEAR_LAG) {
-            const c = candidates.get(key);
-            const hits = c && Math.abs(c.lag - m.lag) <= 1 ? c.hits + 1 : 1;
-            candidates.set(key, { lag: m.lag, hits });
-            if (hits < CONFIRM) continue;
-          }
-          candidates.delete(key);
-          const keep = Math.min(a.group, b.group);
-          const gone = Math.max(a.group, b.group);
-          // a[i] matches b[i + lag]: b says it lag frames later, so a is lag frames ahead of b.
-          const [from, ahead] = a.group === gone ? [a, b.ahead + m.lag] : [b, a.ahead - m.lag];
-          const shift = ahead - from.ahead;
-          for (const s of sources.values()) if (s.group === gone) { s.group = keep; s.ahead += shift; }
-          // Until the switch at a pause, play the copy the older group was playing.
-          if (!playing.has(keep) && playing.has(gone)) playing.set(keep, playing.get(gone));
-          playing.delete(gone);
-          note(`Teams brought the same audio in twice (${Math.abs(m.lag) * 20} ms apart): playing it once.`);
-        }
-      }
-    }
-
-    /** Recreates `track`'s reader and keep-alive player in place (same group/order), to recover from
-     * Chrome's decoder stalling on it while packets keep arriving (see checkStall). */
-    function revive(track) {
-      const s = sources.get(track);
-      if (!s) return false;
-      s.reader.cancel().catch(() => {});
-      ownPlayers.delete(s.el);
-      s.el.srcObject = null;
-      const el = new Audio();
-      ownPlayers.add(el);
-      el.muted = true;
-      el.srcObject = new MediaStream([track]);
-      el.play().catch(() => {});
-      s.el = el;
-      s.reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
-      s.lastData = performance.now(); // a moment's grace before this could count as stalled again
-      read(s);
-      return true;
-    }
-
-    return {
-      add,
-      revive,
-      /** For a stall report: each track being read, how long since it delivered audio, its player. */
-      describe() {
-        const now = performance.now();
-        return [...sources.values()].map(s => `track ${s.n} ${s.track.readyState}${s.track.muted ? ' muted' : ''}, `
-          + `${s.lastData ? `last audio ${((now - s.lastData) / 1000).toFixed(1)} s ago` : 'never delivered'}, `
-          + `own player ${s.el.paused ? 'paused' : 'playing'}`).join('; ') || 'no tracks';
-      },
-      /** How many of the caller's tracks are being read. */
-      get size() { return sources.size; },
-      prune() { for (const track of [...sources.keys()]) if (track.readyState === 'ended') drop(track); },
-      close() { for (const track of [...sources.keys()]) drop(track); },
-    };
-  }
-
-  /** Best correlation of two loudness histories within ±MAX_LAG frames, or null if either has no speech to compare. */
-  function similarity(x, y) {
-    const n = Math.min(x.length, y.length, HISTORY);
-    const a = x.slice(-n).map(v => Math.log10(v + 1e-3));
-    const b = y.slice(-n).map(v => Math.log10(v + 1e-3));
-    if (spread(a) < MIN_SPREAD || spread(b) < MIN_SPREAD) return null;
-    let best = null;
-    for (let lag = -MAX_LAG; lag <= MAX_LAG; lag++) {
-      const from = Math.max(0, -lag);
-      const to = Math.min(n, n - lag);
-      if (to - from < MIN_OVERLAP) continue;
-      let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
-      for (let i = from; i < to; i++) {
-        const p = a[i], q = b[i + lag];
-        sa += p; sb += q; saa += p * p; sbb += q * q; sab += p * q;
-      }
-      const m = to - from;
-      const va = saa - sa * sa / m;
-      const vb = sbb - sb * sb / m;
-      const corr = va > 0 && vb > 0 ? (sab - sa * sb / m) / Math.sqrt(va * vb) : 0;
-      if (!best || corr > best.corr) best = { corr, lag };
-    }
-    return best;
-  }
-
-  function spread(values) {
-    const mean = values.reduce((s, v) => s + v, 0) / values.length;
-    return Math.sqrt(values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length);
   }
 
   // ---- Outgoing: the server's audio into the call ------------------------------------------
@@ -1096,55 +882,6 @@
     };
   }
 
-  /** Second-order low-pass (RBJ biquad) that filters a Float32Array in place, keeping state between calls. */
-  function lowpass(fs, f0) {
-    const w = 2 * Math.PI * f0 / fs;
-    const alpha = Math.sin(w) / (2 * Math.SQRT1_2);
-    const cos = Math.cos(w);
-    const a0 = 1 + alpha;
-    const b0 = (1 - cos) / 2 / a0, b1 = (1 - cos) / a0, b2 = b0, a1 = -2 * cos / a0, a2 = (1 - alpha) / a0;
-    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    return (x) => {
-      for (let i = 0; i < x.length; i++) {
-        const y = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = x1; x1 = x[i]; y2 = y1; y1 = y;
-        x[i] = y;
-      }
-    };
-  }
-
-  /** Float32 at `fromRate` -> Float32 at 16 kHz (linear interpolation; input is already low-passed). */
-  function resampler(fromRate) {
-    const step = fromRate / RATE;
-    let pos = 0;   // read position in the current chunk; -1 means `last`
-    let last = 0;  // final sample of the previous chunk
-    return (input) => {
-      const out = [];
-      while (pos < input.length - 1) {
-        const i = Math.floor(pos);
-        const a = i < 0 ? last : input[i];
-        out.push(a + (input[i + 1] - a) * (pos - i));
-        pos += step;
-      }
-      pos -= input.length;
-      last = input[input.length - 1];
-      return out;
-    };
-  }
-
-  /** Collects 16 kHz float samples into 20 ms Int16 frames. */
-  function framer(emit) {
-    let frame = new Int16Array(FRAME);
-    let filled = 0;
-    return (samples) => {
-      for (let k = 0; k < samples.length; k++) {
-        const s = Math.max(-1, Math.min(1, samples[k]));
-        frame[filled++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        if (filled === FRAME) { emit(frame.buffer); frame = new Int16Array(FRAME); filled = 0; }
-      }
-    };
-  }
-
   // ---- Channel to content.js ---------------------------------------------------------------
 
   function onCommand({ data }) {
@@ -1153,6 +890,7 @@
       case 'arm': arm(data.callId); break;
       case 'audio': if (bridge?.callId === data.callId) bridge.play(data.pcm); break;
       case 'mute': if (bridge?.callId === data.callId) bridge.setMuted(!!data.muted); break;
+      case 'hold': if (bridge?.callId === data.callId) bridge.setHeld(!!data.held); break;
       case 'stop': disarm(); if (!data.callId || bridge?.callId === data.callId) bridge?.stop(data.reason || 'Stopped.'); break;
       case 'video-offer': if (bridge?.callId === data.callId) bridge.startVideo(data.sdp); break;
       case 'video-ice': if (bridge?.callId === data.callId) bridge.videoIce(data.candidate); break;

@@ -17,20 +17,32 @@
     if (msg.type === 'bridge-arm') setTimeout(() => deliver({ type: 'bridge-arm', callId: crypto.randomUUID(), caller: msg.caller, ringId: msg.ringId }), 0);
   }
 
-  // Two linked chrome.runtime.Port look-alikes. Messages are JSON-cloned like the real thing.
+  // Two linked chrome.runtime.Port look-alikes. Messages are JSON-cloned like the real thing, and
+  // arrive in the order they were posted, a disconnect after them (one queue: separate timers can
+  // fire out of order, since Chrome clamps timers set from nested timer callbacks).
   function portPair(name) {
     const make = () => {
+      const queue = [];
+      const deliver = (item) => {
+        queue.push(item);
+        if (queue.length > 1) return;
+        setTimeout(() => {
+          for (const it of queue.splice(0)) {
+            if (it.disconnect) p.other.disc.forEach(fn => fn());
+            else p.other.msg.forEach(fn => fn(it.copy));
+          }
+        }, 0);
+      };
       const p = {
         name, closed: false, msg: [], disc: [],
         postMessage(m) {
           if (p.closed) throw new Error('Attempting to use a disconnected port object');
-          const copy = JSON.parse(JSON.stringify(m));
-          setTimeout(() => p.other.msg.forEach(fn => fn(copy)), 0);
+          deliver({ copy: JSON.parse(JSON.stringify(m)) });
         },
         disconnect() {
           if (p.closed) return;
           p.closed = p.other.closed = true;
-          setTimeout(() => p.other.disc.forEach(fn => fn()), 0);
+          deliver({ disconnect: true });
         },
         onMessage: { addListener: (fn) => p.msg.push(fn) },
         onDisconnect: { addListener: (fn) => p.disc.push(fn) },

@@ -3,13 +3,15 @@
 // mock page can run the exact same code.
 //
 // Wire protocol (see server/README.md), /call — one connection per bridged call:
-//   extension -> server  text  {type:'hello', token, callId, ringId, caller, format, client, have, sent}   then binary audio frames
+//   extension -> server  text  {type:'hello', token, callId, ringId, caller, format, client, have, sent, callerAudio: false}
 //                              {type:'mute-state', muted} | {type:'note', message} | {type:'video-answer'|'video-ice'|'video-stop', ...}
 //   server -> extension  text  {type:'ready', iceServers, got} | {type:'rewind', from} (answered with {type:'rewound'})
-//                              | {type:'mute', muted} | {type:'stop', reason} | {type:'error', message}
+//                              | {type:'mute', muted} | {type:'send-hold', held} | {type:'stop', reason} | {type:'error', message}
 //                              | {type:'video-offer'|'video-ice'|'video-stop', ...}  (camera control, see page-audio.js)
 //                              | {type:'end-call'}  (the app pressed "End call": actually hang up, not just release the bridge)
-//   both directions      binary  PCM signed 16-bit little-endian, mono, 16 kHz, 20 ms (640 bytes) per frame
+//   server -> extension  binary  PCM signed 16-bit little-endian, mono, 16 kHz, 20 ms (640 bytes) per frame: the app's voice
+// The caller isn't sent here (callerAudio: false): the apps hear everything the Teams tab plays,
+// callers included, through /teams-sound (offscreen.js). The port still accepts caller frames.
 //
 // Nothing is lost when the connection drops: frames are numbered by their position in the call.
 // On (re)connecting, hello says how many of the app's frames arrived here (have) and the server
@@ -20,7 +22,7 @@
 // WebRTC signaling details live only in page-audio.js (page world) and console.js (operator app).
 (() => {
   const FORMAT = { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1, frameMs: 20 };
-  const CLIENT = 'teams-call-answerer/0.8.5';
+  const CLIENT = 'teams-call-answerer/0.9.0';
   const RECONNECT_FOR_MS = 60000;  // keep reconnecting this long after the connection drops mid-call (the server holds the call as long)
   const HELLO_TIMEOUT_MS = 8000;
   const STUCK_BUFFERED = 1024 * 1024; // ~30 s of audio not leaving: treat the connection as dead and reconnect
@@ -41,7 +43,7 @@
   }
 
   /**
-   * The server's WebSocket address for `path` ('/call' or '/station'), from the Server URL as typed:
+   * The server's WebSocket address for `path` ('/call', '/station' or '/teams-sound'), from the Server URL as typed:
    * wss://host/call, wss://host, wss://host/ and https://host all lead to the same server. Without
    * this, "wss://host/" became "wss://host//station" and "wss://host/" for calls, which the server
    * doesn't serve, so nothing rang and no audio got through.
@@ -50,7 +52,7 @@
     const u = new URL(url);
     if (u.protocol === 'https:') u.protocol = 'wss:';
     if (u.protocol === 'http:') u.protocol = 'ws:';
-    u.pathname = u.pathname.replace(/\/+(call|station|operator)?\/*$/, '') + path;
+    u.pathname = u.pathname.replace(/\/+(call|station|operator|teams-sound|listen)?\/*$/, '') + path;
     u.search = '';
     u.hash = '';
     return u.href;
@@ -71,7 +73,8 @@
    * same call, e.g. after this worker restarted; then 'start' carries the counts so far).
    * Port messages in:  {type:'start', callId, caller, ringId, have, sent} | {type:'audio', seq, data: base64}
    *                    | {type:'mute-state', muted} | {type:'note', message} | {type:'stop', reason}
-   * Port messages out: {type:'connected'} | {type:'audio', data: base64} | {type:'resend', from} | {type:'mute', muted} | {type:'stop', reason}
+   * Port messages out: {type:'connected'} | {type:'audio', data: base64} | {type:'resend', from} | {type:'mute', muted}
+   *                    | {type:'send-hold', held} | {type:'stop', reason}
    * Caller audio must come numbered (seq 1, 2, …); after 'resend' content.js sends again from frame from + 1.
    * getConfig() resolves to { serverUrl, token }. onStatus({state, callId, caller, reason}) reports
    * 'connecting' | 'live' | 'reconnecting' | 'ended' | 'error'. 'live' also carries
@@ -99,7 +102,7 @@
       ws = new WebSocket(endpoint(cfg.serverUrl, '/call'));
       ws.binaryType = 'arraybuffer';
       helloTimer = setTimeout(() => ws.close(), HELLO_TIMEOUT_MS);
-      ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: cfg.token, callId, ringId, caller, format: FORMAT, client: CLIENT, have, sent, since: since || undefined }));
+      ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: cfg.token, callId, ringId, caller, format: FORMAT, client: CLIENT, have, sent, since: since || undefined, callerAudio: false }));
       ws.onmessage = (e) => {
         if (typeof e.data !== 'string') {
           if (ready) { have++; toPort({ type: 'audio', data: toBase64(e.data) }); }
@@ -128,6 +131,8 @@
           toPort({ type: 'resend', from: sent });
         } else if (msg.type === 'mute') {
           toPort({ type: 'mute', muted: !!msg.muted });
+        } else if (msg.type === 'send-hold') {
+          toPort({ type: 'send-hold', held: !!msg.held });
         } else if (msg.type === 'stop') {
           finish(msg.reason || 'The server ended the bridge.');
         } else if (msg.type === 'error') {
@@ -297,5 +302,5 @@
     return { ensure, send, close: teardown, get connected() { return ready; } };
   }
 
-  globalThis.TeamsCallBridge = { FORMAT, toBase64, fromBase64, checkServerUrl, serveBridgePort, testServer, createStation };
+  globalThis.TeamsCallBridge = { FORMAT, CLIENT, endpoint, toBase64, fromBase64, checkServerUrl, serveBridgePort, testServer, createStation };
 })();

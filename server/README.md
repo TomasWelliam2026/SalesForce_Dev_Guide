@@ -9,9 +9,16 @@ The online middle of three machines:
 | **Your computer** | The **Call Bridge app** (`https://your-server/`, installable) |
 
 When Teams rings on the Teams computer, the extension tells the server, and the Call Bridge app rings.
-Click **Answer** in the app: the extension answers in Teams and the call's audio is routed to you.
-You hear the caller on your computer's speakers, and your microphone goes to the caller.
+Click **Answer** in the app: the extension answers in Teams and your microphone goes to the caller.
 All of it is relayed live, in 20 ms frames.
+
+**Teams sound.** The extension also sends everything the Teams tab plays (callers, meetings,
+ringtones, notifications) to the server at all times, and every signed-in app plays it. That is how you
+hear the caller, and everything else Teams plays, without watching the Teams computer. The Teams
+computer itself is silent while its sound is sent. The app shows a **From Teams** level meter for it.
+If the Teams computer isn't sending (because Chrome restarted, for example), the app says so: on the
+Teams computer, right-click the Teams page and choose "Send Teams sound to Safe Job" (or press
+Alt+Shift+S on the Teams tab).
 
 What the server does with a call:
 
@@ -24,7 +31,8 @@ What the server does with a call:
   The call only ends here once the Teams computer confirms it hung up; if that doesn't come within
   15 s, the log says the call is still on there and it shows in the app again.
 - **Nobody takes it.** `FALLBACK=silence` (default) sends silence. `FALLBACK=echo` plays the caller's
-  own audio back, which is useful for testing.
+  own audio back, which is useful for testing. With extension 0.9.0 and later, that audio comes from
+  the Teams sound.
 
 Audio is relayed in memory only. Nothing is written to disk.
 
@@ -181,7 +189,8 @@ docker run -p 8080:8080 -e BRIDGE_TOKEN=... call-bridge
 
 Then put the URL `wss://<your-host>/call` in the extension's side panel. If your platform has an idle
 timeout, make sure it allows WebSockets. The server pings every 20 s to keep connections open.
-`GET /healthz` returns `{ ok: true, calls: n }` for health checks.
+`GET /healthz` returns `{ ok: true, calls: n, …, teamsSound: { live, listeners, … } }` for health checks.
+`teamsSound.live` says whether the Teams computer's sound is coming in.
 
 Camera control additionally needs `turn-server.js` reachable over UDP at the same hostname (see
 "Camera control" above); most container platforms don't forward arbitrary UDP ports to a container,
@@ -220,6 +229,15 @@ camera, or one named like a camera. If Windows doesn't expose one (in Sound sett
 the app says so and keeps the headset. Microphones are always opened by exact device, never "any
 microphone".
 
+**Send audio** (on the call card) stops your voice going to the caller, and starts it again, without
+muting. Teams on the Teams computer still shows you as unmuted, and **Mute** works as before. Meanwhile
+the Teams computer's side panel shows "Held by the app". Each new call starts with sending on.
+
+**Levels.**
+- **From Teams** shows the Teams sound as it arrives, whenever the app is connected.
+- **Your microphone**, on a call, shows your microphone level and whether it's being sent, held or
+  muted. A red mark means it clipped (too loud): lower the microphone level.
+
 **Take full control (camera)**, shown once on a call, sends this computer's camera into the call (see
 "Camera control" above). It asks for the camera the first time it's clicked, not at sign-in, since it's
 only needed while actually in control. **Stop camera** hands the video back; leaving the call does the same.
@@ -234,12 +252,16 @@ Plug your own handler in here, for example a speech bot, instead of the operator
    (`have`, `sent` and `since` matter on a reconnect, see below).
 2. The server replies with `{"type":"ready","callId":"…","handler":"operator|echo|silence","iceServers":[…],"got":n}`, or closes with code `4001` for a bad token or `4002` for a bad or missing hello within 5 s. `iceServers` is a standard `RTCConfiguration.iceServers` array pointing at `turn-server.js`, for camera control.
 3. Both directions then carry **binary** frames: PCM signed 16-bit little-endian, mono, 16 kHz, 20 ms (640 bytes).
+   Extension 0.9.0 and later send `"callerAudio":false` in the hello, and no caller frames: the caller
+   is heard in the Teams sound instead (see `/teams-sound` below).
 4. Mute is shared. The server sends `{"type":"mute","muted"}` when the app presses Mute.
    The extension presses Teams' own Mute button and answers with `{"type":"mute-state","muted"}`, which it also sends when someone mutes in Teams.
 5. Camera control: the operator app offers a WebRTC video connection and the extension answers it, relayed as-is: `{"type":"video-offer"|"video-answer","sdp":"…"}` and `{"type":"video-ice","candidate":{…}|null}` either direction, `{"type":"video-stop"}` either direction to end it. The server never looks inside the SDP.
-6. Either side can end the bridge. The server sends `{"type":"stop","reason":"…"}`, and the extension
+6. The server sends `{"type":"send-hold","held"}` when the app stops or resumes sending its audio. The
+   extension only displays it. It's sent again after a reconnect while the audio is held.
+7. Either side can end the bridge. The server sends `{"type":"stop","reason":"…"}`, and the extension
    then gives the microphone back to Teams. The client sends `{"type":"end","reason":"…"}` when the call ends.
-7. `{"type":"hello",…,"test":true}` is answered with `ready` and closed.
+8. `{"type":"hello",…,"test":true}` is answered with `ready` and closed.
 
 **No audio lost.** Every frame is numbered by its position in the call, per direction. When a
 connection drops mid-call (or dies without anyone noticing yet), the side reconnects within a minute
@@ -270,14 +292,30 @@ A `/call` hello that carries the answered `ringId` is routed to the operator who
 
 **`/operator`**, used by the app: the client sends `{"type":"hello","token":"…"}` (plus `resume` and `have` to get its call back after a reconnect, see above). The server
 sends `{"type":"ready","iceServers":[…]}` then `{"type":"calls","calls":[…],"rings":[…],"stations":n,"mine":id}` whenever anything changes.
-The client can send `{"type":"answer"|"decline","ringId"}`, `{"type":"take","callId"}`, `{"type":"mute","muted"}`,
+The client can send `{"type":"answer"|"decline","ringId"}`, `{"type":"take","callId"}`, `{"type":"mute","muted"}`, `{"type":"send-hold","held"}`,
 `{"type":"release"}`, `{"type":"stop","callId"}` (hand the bridge back) or `{"type":"end-call","callId"}`
 (hang up on the Teams computer too). The server sends `{"type":"mute-state","callId","muted"}`
-whenever the Teams computer's mute changes.
+whenever the Teams computer's mute changes. `taken` carries `held`: it's kept when the app resumes
+its call, and false when a call is taken afresh. `calls` also carries `teamsSound` (see `/listen`).
 Binary frames use the same PCM format.
 Camera control (`callId` required, so the server knows which `/call` to relay to): the client sends
 `{"type":"video-offer","callId","sdp"}` or `{"type":"video-ice"|"video-stop","callId",…}`; the server
 relays `{"type":"video-answer"|"video-ice","sdp"|"candidate"}` back from the extension, unchanged.
+
+**`/teams-sound`**, the extension's Teams sound, authenticated with `BRIDGE_TOKEN`:
+1. The client sends `{"type":"hello","token","client","format"}`.
+2. The server answers `{"type":"ready"}`, or closes with `4001` for a bad token.
+3. The client then sends binary frames in the PCM format above, all the time.
+
+There's one source at a time. A newer one replaces the older, which is closed with `4003`, and the
+replacement is logged.
+
+**`/listen`**, the app's Teams sound, authenticated with `OPERATOR_TOKEN`:
+1. The client sends `{"type":"hello","token"}`.
+2. The server sends `{"type":"ready"}`, then `{"type":"teams-sound","live",…}` straight away and on every
+   change (with `reason` when it isn't live), and the Teams sound as binary frames.
+
+Nothing is held for a listener: one that falls more than 300 ms behind skips frames.
 
 ## Test
 
@@ -286,6 +324,6 @@ npm test
 ```
 
 The test starts the server on a random port. It checks authentication, the echo fallback,
-operator take and hand-back, camera-control signaling relay, and runs the extension's own `bridge.js`
+operator take and hand-back, the Teams sound relay to every listener, the Send audio hold, camera-control signaling relay, and runs the extension's own `bridge.js`
 against the server. It doesn't exercise `turn-server.js` or real WebRTC media (no camera/network in CI);
 see `teams-auto-answer/README.md` for how that was verified against a mock Teams page.

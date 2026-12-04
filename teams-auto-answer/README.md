@@ -5,22 +5,32 @@ server, so calls are answered and talked on from the **Call Bridge app** on anot
 (the server and the app are in [`../server`](../server/README.md)).
 
 - Every Teams call that rings here also rings in the app. **Answer** / **Decline** there presses Teams' own button here.
-- Once a call is answered (in the app, by a person clicking Teams' Accept here, or by joining a meeting), the
-  call's audio streams to the server and on to the app, and the app's microphone goes to the caller in
-  place of this computer's.
-- **Mute**, **camera control** and **End call** in the app act on Teams here.
+- **Everything the Teams tab plays** (callers, meetings, ringtones, notifications) is sent to the server
+  all the time, in or out of a call, and every signed-in app plays it. This computer stays silent
+  meanwhile, so nothing is heard twice or picked up by a microphone in the room (or JetKVM).
+- Once a call is answered (in the app, by a person clicking Teams' Accept here, or by joining a meeting),
+  the app's microphone goes to the caller in place of this computer's.
+- **Mute**, **camera control** and **End call** in the app act on Teams here. The app's **Send audio**
+  switch holds its voice without muting Teams.
 
-It shows its connection settings and, during a bridged call, **Your voice**, only inside the extension
-(nothing is drawn on the Teams page):
+It shows its connection settings, **Teams audio** and, during a bridged call, **Your voice**, only
+inside the extension (nothing is drawn on the Teams page):
 
-- **App audio received**, a live bar in the side panel that moves with the Call Bridge app's audio as
-  this extension receives it (content.js measures every 20 ms frame and sends the loudest of each 50 ms),
-  with its level in dBFS and a peak marker: **Receiving**, or **No signal** when nothing has arrived for
-  half a second.
-- Whether that voice goes into the Teams call, in the side panel and on the toolbar icon's badge: **ON** (green) while the voice goes out to the caller, **MUTE** (grey) while
-muted, **!** (red) when nothing arrives from the app, or when it arrives but Teams sends no audio
-packets to the caller. page-audio.js measures it once a second: the app's frames that arrived, those
-written into the call's outgoing track, their loudness, and the audio packets that track's sender sent.
+- **Teams audio sent**, a live bar in the side panel that moves with the Teams tab's sound as it's sent
+  (offscreen.js measures every 20 ms frame and sends the loudest of each 50 ms), with its level in dBFS
+  and a peak marker: **Sending**, **Not reaching the server** (captured, but the connection is down) or
+  **No signal**.
+- **App audio received**, a second bar that moves with the Call Bridge app's audio as this extension
+  receives it (content.js, the same way): **Receiving**, **Held by the app** (its Send audio is off), or
+  **No signal** when nothing has arrived for half a second.
+- Whether that voice goes into the Teams call, in the side panel and on the toolbar icon's badge:
+  **ON** (green) while the voice goes out to the caller, **HOLD** (grey) while the app holds it,
+  **MUTE** (grey) while muted, **!** (red) when nothing arrives from the app, or when it arrives but
+  Teams sends no audio packets to the caller. page-audio.js measures it once a second: the app's frames
+  that arrived, those written into the call's outgoing track, their loudness, and the audio packets that
+  track's sender sent. Outside a call the badge shows **SND** (amber) while the Teams tab's sound isn't
+  being sent.
+
 Everything else about calls is recorded in the server's log.
 
 > Works with Teams **in the browser** only (teams.microsoft.com, teams.cloud.microsoft, teams.live.com).
@@ -33,6 +43,7 @@ Everything else about calls is recorded in the server's log.
 3. Click **Load unpacked** and select this `teams-auto-answer` folder.
 4. Open Teams in a tab (Teams tabs that were already open reload by themselves).
 5. In the Teams tab, allow the microphone when the browser asks, so a permission prompt never holds up a call.
+6. Right-click the Teams page and choose **Send Teams sound to Safe Job**: **Teams audio** starts (see below).
 
 ## Connecting to the server
 
@@ -52,6 +63,29 @@ The token is stored only on this computer (`chrome.storage.local`), not synced.
 
 The extension applies it when it's installed or reloaded. The file is git-ignored because it holds a secret.
 
+## Teams audio
+
+Everything the Teams tab plays goes to the server, and from there to every signed-in Safe Job app, all
+the time: the caller and everyone else in a call or meeting, ringtones, notifications. That is how the
+operator hears Teams; nothing has to be listened to through JetKVM any more.
+
+- **Starting it takes one click on the Teams tab.** Chrome only lets an extension capture a tab after
+  someone invoked it there: right-click the Teams page and choose **Send Teams sound to Safe Job** (or press
+  **Alt+Shift+S** on the Teams tab; in testing the menu item always worked, the shortcut only sometimes).
+  Opening the side panel doesn't count (Chrome says the extension "has not been invoked for the current
+  page"). This is
+  needed again after every Chrome start or extension update; until then the badge shows **SND** and the
+  app says Teams sound isn't available.
+- **This computer is silent while it's sent.** Chrome takes a captured tab's sound off the speakers, and the
+  extension doesn't play it back. **Stop sending** in the side panel gives this computer its sound back
+  (and the app stops hearing Teams).
+- **It keeps going in the background.** Working in another tab or window (Outlook, say), Teams reloading,
+  or Teams moving a call's media between its frames doesn't interrupt it. It stops when the Teams tab is
+  closed. Teams must run in its own tab: one tab is captured at a time, and invoking the extension on
+  another Teams tab moves the capture there.
+- It's live only: the side panel and the server drop what can't be sent within about 300 ms, so the app is
+  never behind. Nothing is stored.
+
 ## What happens on a call
 
 The bridge starts when a person answers: **Answer in the Call Bridge app**, or a click on **Teams' own
@@ -59,11 +93,12 @@ Accept button** here. A click the extension makes by itself never starts it, and
 **Meetings** have no ring: the bridge starts when Teams' in-call toolbar (Leave + Mic) appears, however
 the meeting was joined.
 
-- Everything you'd hear from the caller goes to the server as 16 kHz mono PCM.
-- What the server sends back replaces this computer's microphone in the call.
-- **This computer's speakers are silent** while the call is bridged (Teams' players are set to volume 0),
-  so the caller isn't heard twice when this computer and the app are in one room. The volume comes back
-  when the bridge stops. The tab itself isn't muted: Chrome stops delivering a muted tab's call audio.
+- The caller is heard in the app through **Teams audio** (above), not through the bridge.
+- What the server sends back (the app's microphone) replaces this computer's microphone in the call.
+  The app's **Send audio** switch stops it without muting Teams: Teams here still shows unmuted, and the
+  side panel shows **Held by the app**.
+- Teams' players here keep their volume (the tab capture needs Teams to keep playing); the tab itself is
+  never muted either.
 - **Mute is shared.** Mute in the app presses Teams' **Mute mic** here, and Teams' Mute here mutes the
   bridge and shows in the app. If this computer has no microphone, the app's Mute alone decides.
 - **Take full control (camera)** in the app puts that computer's camera into the call in place of this
@@ -74,8 +109,11 @@ the meeting was joined.
   there was no button to press), the server log says so.
 
 The bridge stops, and Teams gets its microphone back, when the call ends or the app hands it back.
-Connection drops of up to a minute, including a server restart, don't lose any audio: the last minute is
-kept and sent again (see the server README, "No audio lost").
+Teams sometimes keeps a call's connection open after the call has ended (seen in Teams inside Outlook),
+so the call also counts as ended once its Leave button, shown earlier in the same page, has been gone
+for 10 s with no audio packets coming in from the caller all that time.
+Connection drops of up to a minute, including a server restart, don't lose any of the app's audio: the
+last minute is kept and sent again (see the server README, "No audio lost").
 
 > **Consent.** The bridge sends other people's voices to a server. In many places, including several US states and the EU,
 > everyone on the call must be told, or must agree, before a call is recorded or relayed. Your organization's Teams policy
@@ -84,10 +122,19 @@ kept and sent again (see the server README, "No audio lost").
 ### Teams' media comes from the relay, not this computer's devices
 
 This computer's camera and microphones aren't used. When Teams asks for a camera or microphone, the
-extension answers at once with placeholder tracks (black video, inaudible audio), so Teams always
-sets up sending audio and video, whatever devices this computer has and whatever other extensions
-(noise removers) would do with a real device. The bridge then puts the server's audio and the Call
-Bridge app's camera on those channels; neither is filtered or processed by the extension.
+extension answers at once with its own tracks, so Teams always sets up sending audio and video, whatever
+devices this computer has and whatever other extensions (noise removers) would do with a real device:
+
+- **Audio:** an inaudible track; the bridge puts the server's audio (the app's voice) on Teams' audio
+  sender in its place.
+- **Video:** the relay video track: black frames, or the Call Bridge app's camera while it's sent. Teams
+  plays that same track in its own "you" tile, so the tile shows the app's camera wherever Teams draws it,
+  and the bridge also puts it on every video sender of the call.
+- **No camera or microphone here:** Teams would grey out its Camera (or Mic) button and never ask for one,
+  so its "you" tile could never show the app's camera. Teams is shown a **Safe Job camera** (and **Safe
+  Job microphone**) in their place; asking for it gets the relay's track like any other request.
+
+Neither is filtered or processed by the extension.
 
 Teams' camera on this computer follows the app's camera exactly: on while the app sends its camera,
 off at all other times, from the pre-join screen on (it's switched back off if turned on here).
@@ -95,33 +142,33 @@ off at all other times, from the pre-join screen on (it's switched back off if t
 The app controls this computer's voice entirely: its Mute decides whether the caller hears it, and
 Teams' Mute button here is pressed to match, so the others see the right state (Teams may join
 muted; it's unmuted to match the app). Pressing Teams' Mute here is switched back; it never silences
-the app. Teams' "you" tile
-shows the app's camera, unmirrored, exactly as the other side sees it.
+the app. Teams' "you" tile shows the app's camera, unmirrored, exactly as the other side sees it, and
+black when the app's camera is off.
 
 ## How it works
+
+`offscreen.js` (the extension's offscreen page, started by `background.js` with a stream id from
+`chrome.tabCapture`) holds the capture of the Teams tab: it reads it (`MediaStreamTrackProcessor`),
+resamples it to 16 kHz and sends it to the server's `/teams-sound` all the time. It plays nothing, which is
+what keeps this computer silent. Until 0.9.0 the caller was read from the call's WebRTC tracks instead;
+that lost the caller whenever Teams played the call somewhere those tracks couldn't be followed (every call
+from 2026-12-03 on), and never covered ringtones or meetings nobody had taken.
 
 `page-audio.js` runs in Teams' own page context from the first moment, to see the WebRTC connections
 Teams creates. Chrome runs it in every frame that shows a Teams page, but not in blank helper frames
 (about:blank, srcdoc, blob:). Teams can create a call's connection with such a frame's own
 `RTCPeerConnection`, so the script also patches every same-origin helper frame the page opens: when it's
-inserted, when its window is asked for, and again after it loads. It does nothing until armed. Then it reads every incoming audio track
-(`MediaStreamTrackProcessor`), resamples it to 16 kHz, and swaps the outgoing microphone track
-(`RTCRtpSender.replaceTrack`) for one that plays the server audio (`MediaStreamTrackGenerator`, which needs
-no click in the page), on every connection of the call, including ones Teams adds mid-call. When Teams
-moves a call to another media server, it briefly carries the same audio on two connections, and it can
-bring the caller in on two tracks of one connection; the extension recognizes the copies by their loudness
-pattern, up to 1 s apart, and plays them once, switching to the newer copy during a pause, so nothing is
-doubled or cut. Copies more than 300 ms apart must match for 3 s first, so two different voices are never
-taken for one. What it notices is sent to the server log, including each extra audio track it reads,
-a connection Teams adds to the call (and where it was made) and Teams renegotiating a connection so
-that it no longer brings the caller's audio in. If the caller's
-audio stops reaching it for 2 s while the call goes on, it logs what the call's audio looks like at that
-moment: each connection's state, where it was made, how its audio was negotiated (both ways, with the
-far end's stream ids), how many audio packets arrive and how much of them is decoded, Teams' players,
-the page's frames (and whether connections in them can be seen), and whether the page is in the
-background. Chrome hands on audio (silence, if need be) even when no packets arrive, so packets
-arriving with nothing decoded points at this browser; no packets with samples still counted, at the
-network; neither, at Teams having changed the connection.
+inserted, when its window is asked for, and again after it loads. It does nothing until armed. Then it swaps
+the outgoing microphone track (`RTCRtpSender.replaceTrack`) for one that plays the server audio
+(`MediaStreamTrackGenerator`, which needs no click in the page), on every connection of the call,
+including ones Teams adds mid-call. That track is clocked by one of the call's incoming audio tracks, which
+Chrome delivers every 10-20 ms even while the tab is in the background (timers can be slowed to once a
+second there). It counts the call's incoming audio packets once a second. What it notices goes to the
+server log: a connection Teams adds to the call (and where it was made), Teams renegotiating a connection
+so that it no longer brings the caller's audio in, and, when no audio packets come in for 2 s while the
+call goes on, each connection's state, where it was made, how its audio was negotiated (both ways, with
+the far end's stream ids), Teams' players, the page's frames (and whether connections in them can be
+seen), and whether the page is in the background.
 
 `content.js` finds ringing calls, presses Teams' buttons for the app, relays the audio to the background
 worker (which holds the WebSocket, `bridge.js`), and decides *when* to arm: a trusted press on a detected
@@ -135,10 +182,11 @@ self-heals if the bridge drops while the meeting continues.
 
 Camera control travels over a direct WebRTC connection to the app (signaled through the server), which
 needs the server's TURN relay (`server/turn-server.js`) to cross networks; see
-[`server/README.md`](../server/README.md#camera-control). `page-audio.js` answers that offer and swaps the
-app's camera into the call's video sender, forcing the transceiver to `sendrecv` first if Teams had it
-`recvonly` or hadn't negotiated video at all. Stopping puts back the previous track and direction (a `null`
-track alone would leave the far end showing a frozen frame).
+[`server/README.md`](../server/README.md#camera-control). `page-audio.js` answers that offer and feeds the
+app's camera into the relay video track (the one Teams got as its camera), and puts that track on the
+call's video senders, forcing the transceiver to `sendrecv` first if Teams had it `recvonly` or hadn't
+negotiated video at all. Stopping goes back to black and puts back the previous track and direction (a
+`null` track alone would leave the far end showing a frozen frame).
 
 **Detecting a ringing call.** Teams' markup changes often, so the extension doesn't rely on class names.
 It looks for visible buttons whose accessible name (`aria-label`, `title`, `data-tid` or text) looks like
@@ -152,11 +200,12 @@ short text) that mentions an incoming call ("Incoming call from …", "… is ca
 |---|---|
 | `manifest.json` | Permissions and content-script matches |
 | `detector.js` | Finds ringing calls and their Accept/Decline buttons (no Chrome APIs) |
-| `content.js` | Runs in Teams: reports rings, presses buttons for the app, arms the bridge, shares mute/camera, relays audio |
-| `page-audio.js` | Runs in the page's own context: reads the call's audio, swaps the mic track, answers camera-control offers |
+| `content.js` | Runs in Teams: reports rings, presses buttons for the app, arms the bridge, shares mute/camera, relays the app's audio |
+| `page-audio.js` | Runs in the page's own context: swaps the mic track, gives Teams the relay video track, answers camera-control offers |
+| `offscreen.*` | Holds the capture of the Teams tab's sound and sends it to the server |
 | `bridge.js` | WebSocket client for the server (also used by the server's tests) |
-| `background.js` | The always-on link to the server, the bridge connections, keeps Teams tabs from being put to sleep |
-| `panel.*` | Side panel: server URL, access token, connection status and "Your voice" |
+| `background.js` | The always-on link to the server, the bridge connections, starts the Teams audio capture, keeps Teams tabs from being put to sleep |
+| `panel.*` | Side panel: server URL, access token, connection status, "Teams audio" and "Your voice" |
 | `test/` | A mock Teams page plus a `chrome.*` API shim for testing without Teams |
 
 ## Testing without Teams
@@ -176,8 +225,11 @@ __bridgeConfig = { serverUrl: 'ws://localhost:8787/call', token: 'local-dev-toke
 __ringFluent('Jane Doe');
 const ring = __sentToBackground.find(m => m.type === 'call-detected');
 await __sendToContent({ type: 'remote-answer', ringId: ring.ringId, action: 'audio' });   // what the app's Answer does
-await __callerHears(2000);   // bridged: echo440 loud, mic220 silent
+await __callerHears(2000);   // bridged: mic220 silent (the app's audio replaces it)
 ```
+
+(Since 0.9.0 the bridge sends no caller audio, so the echo fallback has nothing from the mock to echo:
+the caller hears the app's audio, or silence.)
 
 Then `__switchServer()`, `__closeOld()`, `__addOtherSpeaker()` and `__speak(seconds)` simulate Teams moving
 the call to another media server, another participant, and speech; `__out` records the loudness of every
@@ -196,17 +248,23 @@ __tcaPort.postMessage({ type: 'video-offer', callId: 'cam-test', sdp: offer.sdp 
 // then feed opPc the resulting video-answer/video-ice messages the same way __tcaPort delivers them
 ```
 
-`http://localhost:8765/test/speaker-silence.html` (press Start, about 15 s) checks that Teams' player of
-the caller goes silent while bridged, that the call's audio still reaches the bridge the whole time
-(50 frames a second), and that the volume comes back afterwards. The page title shows PASS or FAIL.
-`test/receiver-alone.html` checks the same flow when Teams plays the caller through no element of its own.
-`test/helper-frame.html` checks that the caller's audio keeps reaching the bridge when Teams moves it,
-mid-call, to a connection made in a blank helper frame and stops bringing it in on the first one.
+Each of these pages has a Start button and shows PASS or FAIL in its title:
+
+- `test/speaker-silence.html` (about 10 s): Teams' player keeps its volume while bridged, the bridge counts
+  the caller's incoming packets (about 50 a second) and reads no caller audio.
+- `test/helper-frame.html` (about 20 s): the bridge follows the call when Teams moves it, mid-call, to a
+  connection made in a blank helper frame and stops bringing it in on the first one.
+- `test/camera-relay.html` (about 10 s): Teams' camera is black until the app's camera is sent, then its
+  self-view shows the app's camera, unmirrored, and goes back to black and mirrored after.
+- `test/background-clock.html` (about 35 s; switch to another tab right after Start): the app's voice goes
+  out evenly while the tab is in the background.
 
 ## Limitations
 
 - The Teams tab must stay open and signed in. If calls stop ringing in the app, turn off the browser's
   Memory Saver for Teams.
+- Teams audio needs one click on the Teams tab after every Chrome start or extension update (Chrome's rule
+  for capturing a tab).
 - The extension can't click Windows notifications, only the call UI inside the Teams page.
   Teams web shows that UI even when its tab is in the background.
 - Ring detection matches English Teams labels. Another language needs the patterns in `detector.js` extended.

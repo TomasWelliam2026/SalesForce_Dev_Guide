@@ -77,28 +77,57 @@ const station = Bridge.createStation({
 station.ensure();
 // The worker can be stopped while idle; the alarm brings it back and reconnects if needed.
 chrome.alarms.create('station', { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === 'station') station.ensure(); });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== 'station') return;
+  station.ensure();
+  checkTabSound();
+});
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if ((area === 'sync' && changes.serverUrl) || (area === 'local' && changes.bridgeToken)) station.ensure();
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if ((area === 'sync' && changes.serverUrl) || (area === 'local' && changes.bridgeToken)) {
+    station.ensure();
+    // A new server URL or token reaches the running Teams sound capture too.
+    if (await hasOffscreen()) chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-config', ...(await getConfig()) }).catch(() => {});
+  }
 });
 
 // ---- "Your voice": is the local app's voice going into the Teams call? ------------------------------
 // page-audio.js reports once a second during a bridged call (see reportVoice). Shown in the side panel
-// and on the toolbar icon: ON (green) while it goes out, MUTE (grey), ! (red) when it doesn't.
+// and on the toolbar icon: ON (green) while it goes out, HOLD (grey) while the app holds it (its Send
+// audio switch), MUTE (grey), ! (red) when it doesn't arrive or doesn't reach the caller.
 const VOICE_BADGE = {
   sending: { text: 'ON', color: '#188038' },
+  held: { text: 'HOLD', color: '#5f6368' },
   muted: { text: 'MUTE', color: '#5f6368' },
   waiting: { text: '!', color: '#c5221f' },
   blocked: { text: '!', color: '#c5221f' },
 };
+// Outside a bridged call the badge says whether the Teams sound is being sent: SND (amber) when it isn't.
+const SOUND_OFF_BADGE = { text: 'SND', color: '#b06000' };
+const VOICE_STALE_MS = 4000; // no voice report for this long: the call is over
 
 /** What a report means. 'waiting': nothing from the app; 'blocked': it arrives but doesn't reach the caller. */
 function voiceState(v) {
+  if (v.held) return 'held'; // the app sends nothing on purpose: not a fault
   if (v.muted) return 'muted';
   if (!v.received && !v.sent) return 'waiting';
   if (!v.onCall || v.packets === 0) return 'blocked';
   return 'sending';
+}
+
+/** The toolbar badge: the voice state during a bridged call, otherwise SND while Teams' sound isn't sent. */
+async function updateBadge() {
+  const { voice, tabSound } = await chrome.storage.session.get(['voice', 'tabSound']);
+  let badge = null;
+  if (voice && Date.now() - voice.time < VOICE_STALE_MS) badge = VOICE_BADGE[voice.state];
+  else if (tabSound?.state !== 'sending') badge = SOUND_OFF_BADGE;
+  await chrome.action.setBadgeText({ text: badge?.text || '' });
+  if (badge) await chrome.action.setBadgeBackgroundColor({ color: badge.color });
+  await chrome.action.setTitle({
+    title: tabSound?.state === 'sending'
+      ? 'Teams Call Answerer: Teams sound is being sent'
+      : `Teams Call Answerer: Teams sound is NOT being sent. ${SOUND_HOWTO}`,
+  });
 }
 
 async function showVoice(msg) {
@@ -106,21 +135,123 @@ async function showVoice(msg) {
   if (msg.ended) {
     if (current && current.callId !== msg.callId) return; // an older call's late goodbye
     await chrome.storage.session.remove('voice');
-    await chrome.action.setBadgeText({ text: '' });
-    return;
+  } else {
+    await chrome.storage.session.set({ voice: { ...msg, state: voiceState(msg), time: Date.now() } });
   }
-  const state = voiceState(msg);
-  await chrome.storage.session.set({ voice: { ...msg, state, time: Date.now() } });
-  const badge = VOICE_BADGE[state];
-  await chrome.action.setBadgeBackgroundColor({ color: badge.color });
-  await chrome.action.setBadgeText({ text: badge.text });
+  await updateBadge();
 }
 
-chrome.runtime.onMessage.addListener((msg, sender) => {
+// ---- Teams sound: everything the Teams tab plays, sent to the server's /teams-sound all the time ----
+// offscreen.js holds the capture and the connection. Chrome only lets a tab's sound be captured after
+// the user invoked the extension on that tab: the "Send Teams sound to Safe Job" menu item (right-click
+// the Teams page) or Alt+Shift+S there. Opening the side panel, or a click in it, doesn't count (tried
+// live on 2026-12-05: Chrome answers "Extension has not been invoked for the current page"). After that
+// it keeps running, across Teams reloads and while other tabs (Outlook, say) are in front, until Chrome
+// or the extension restarts or the tab is closed. The captured tab is silent on the Teams computer.
+const OFFSCREEN_URL = 'offscreen.html';
+const SOUND_MENU = 'send-teams-sound';
+// The menu item first: on 2026-12-05 it worked every time, Alt+Shift+S only sometimes.
+const SOUND_HOWTO = 'Right-click the Teams page and choose "Send Teams sound to Safe Job" (or press Alt+Shift+S on the Teams tab).';
+const TEAMS_PAGE = /^https:\/\/teams\.(microsoft\.com|cloud\.microsoft|live\.com)\//;
+
+async function getTabSound() {
+  const { tabSound = { state: 'stopped', reason: 'Not started yet.' } } = await chrome.storage.session.get('tabSound');
+  return tabSound;
+}
+
+async function setTabSound(sound) {
+  await chrome.storage.session.set({ tabSound: { ...sound, time: Date.now() } });
+  await updateBadge();
+}
+
+async function hasOffscreen() {
+  return (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0;
+}
+
+/** Starts sending tab `tabId`'s sound (moving it from another tab, if one was captured). Returns { ok, message }. */
+async function startTabSound(tabId) {
+  const res = await tryStartTabSound(tabId);
+  if (!res.ok) {
+    station.send({ type: 'teams-sound-state', state: 'not started', reason: res.message });
+    // Shown in the side panel, unless another tab's sound is already going out.
+    if ((await getTabSound()).state === 'stopped') await setTabSound({ state: 'stopped', reason: res.message });
+  }
+  return res;
+}
+
+async function tryStartTabSound(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || !TEAMS_PAGE.test(tab.url || '')) return { ok: false, message: 'Open this on the Teams tab: this tab isn\'t Teams.' };
+  const sound = await getTabSound();
+  if (sound.tabId === tabId && ['sending', 'connecting'].includes(sound.state) && await hasOffscreen()) {
+    return { ok: true, message: 'Already sending this tab\'s sound.' };
+  }
+  let streamId;
+  try {
+    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  } catch (err) {
+    return { ok: false, message: `Chrome didn't allow capturing the Teams tab (${err.message}).` };
+  }
+  if (!(await hasOffscreen())) {
+    await chrome.offscreen.createDocument({
+      url: OFFSCREEN_URL, reasons: ['USER_MEDIA'],
+      justification: 'Sends the Teams tab\'s sound to the Safe Job server all the time.',
+    });
+  }
+  const { serverUrl, token } = await getConfig();
+  await setTabSound({ state: 'connecting', reason: '', tabId, title: tab.title || 'Teams' });
+  chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-start', streamId, tabId, serverUrl, token }).catch(() => {});
+  return { ok: true, message: 'Sending the Teams tab\'s sound to the server.' };
+}
+
+async function stopTabSound() {
+  if (await hasOffscreen()) await chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-stop' }).catch(() => {});
+  await setTabSound({ state: 'stopped', reason: 'Stopped from the side panel: the Teams computer plays its own sound again.' });
+}
+
+/** The capture dies with the offscreen page (Chrome or the extension restarted): show it as stopped. */
+async function checkTabSound() {
+  const sound = await getTabSound();
+  if (sound.state !== 'stopped' && !(await hasOffscreen())) {
+    await setTabSound({ state: 'stopped', reason: 'Chrome or the extension restarted.' });
+  } else {
+    await updateBadge();
+  }
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === SOUND_MENU && tab?.id !== undefined) startTabSound(tab.id);
+});
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === 'send-teams-sound' && tab?.id !== undefined) startTabSound(tab.id);
+});
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const sound = await getTabSound();
+  if (sound.tabId === tabId && sound.state !== 'stopped') await setTabSound({ state: 'stopped', reason: 'The Teams tab was closed.' });
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.target === 'offscreen') return false; // for offscreen.js
   (async () => {
     switch (msg.type) {
       case 'voice':
         await showVoice(msg);
+        break;
+      case 'tab-sound-status': { // from offscreen.js
+        const sound = await getTabSound();
+        await setTabSound({ ...sound, state: msg.state, reason: msg.reason || '', tabId: msg.tabId ?? sound.tabId });
+        // Written to the server's log too: the Teams computer is usually only seen through a remote screen.
+        station.send({ type: 'teams-sound-state', state: msg.state, reason: msg.reason || '' });
+        // Settings changed while the capture was starting reach it now (offscreen.js ignores the same ones).
+        if (msg.state !== 'stopped') chrome.runtime.sendMessage({ target: 'offscreen', type: 'tab-sound-config', ...(await getConfig()) }).catch(() => {});
+        break;
+      }
+      case 'tab-sound-start': // { tabId }: the same start, for a page of this extension that has a tab to offer
+        sendResponse(await startTabSound(msg.tabId));
+        break;
+      case 'tab-sound-stop': // from the side panel
+        await stopTabSound();
+        sendResponse({ ok: true });
         break;
       case 'call-detected':
         if (msg.ringId && sender.tab) {
@@ -142,6 +273,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
         break;
     }
   })();
+  return msg?.type === 'tab-sound-start' || msg?.type === 'tab-sound-stop'; // their answer comes later (sendResponse above)
 });
 
 // ---- Setup -------------------------------------------------------------------------------------
@@ -191,13 +323,20 @@ const OBSOLETE_SYNC = ['enabled', 'mode', 'delaySec', 'allowlist', 'blocklist', 
 chrome.runtime.onInstalled.addListener(async () => {
   await chrome.storage.sync.remove(OBSOLETE_SYNC);
   await chrome.storage.local.remove('log');
-  await chrome.action.setBadgeText({ text: '' });
+  chrome.contextMenus.create({
+    id: SOUND_MENU, title: 'Send Teams sound to Safe Job', contexts: ['all'], documentUrlPatterns: TEAMS_URLS,
+  }, () => void chrome.runtime.lastError); // already there after an update
+  await chrome.storage.session.remove(['tabSound', 'voice']); // a reload ended any capture and bridge
+  await updateBadge();
   await applyProvisionedConfig();
   await keepTeamsTabsAlive();
   await reloadTeamsTabs();
 });
 
-chrome.runtime.onStartup.addListener(keepTeamsTabsAlive);
+chrome.runtime.onStartup.addListener(() => {
+  keepTeamsTabsAlive();
+  checkTabSound();
+});
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status !== 'complete' || !tab.url) return;

@@ -38,6 +38,9 @@ h1:not(:first-child) { margin-top: 20px; padding-top: 12px; border-top: 1px soli
 .live-state { font-weight: 600; }
 .live-state[data-state=on] { color: var(--accent); }
 .live-state[data-state=off] { color: var(--danger); }
+.live-state[data-state=held] { color: var(--muted); }
+.row { display: flex; gap: 6px; margin-top: 8px; }
+.row button[hidden] { display: none; }
 .meter { position: relative; height: 12px; border-radius: 6px; background: var(--field); border: 1px solid var(--line); overflow: hidden; }
 /* Green for speech, yellow when loud, red near clipping (-60..0 dBFS across the bar). */
 .meter div { position: absolute; inset: 0; clip-path: inset(0 100% 0 0); background: linear-gradient(90deg, #34a853 0 75%, #fbbc04 75% 90%, #ea4335 90%); }

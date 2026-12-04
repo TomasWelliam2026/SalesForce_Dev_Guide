@@ -1,7 +1,8 @@
 // Call Bridge local app. Installable from Chrome as its own window. It shows Teams calls ringing
 // on the linked Teams computer; Answer makes the extension answer there and routes the call here:
-// the caller's audio plays on this computer and this computer's microphone goes to the caller
-// (PCM s16le, mono, 16 kHz, 20 ms frames).
+// this computer's microphone goes to the caller (PCM s16le, mono, 16 kHz, 20 ms frames). Everything
+// the Teams computer's Teams tab plays (the caller, meetings, ringtones) plays here all the time,
+// from the server's /listen (see "Teams sound" below).
 const RATE = 16000;
 const FRAME = 320;
 const START_BUFFER_S = 0.25; // over two WAN hops (Teams computer -> server -> here), 80 ms was too thin and caused cutouts
@@ -29,6 +30,7 @@ let sentUpTo = 0;   // the last microphone frame sent
 let kept = [];      // [{ seq, pcm }], the last KEEP_FRAMES microphone frames
 let answering = null; // ringId we pressed Answer on, until the call arrives
 let muted = false;
+let held = false;   // Send audio is off: nothing from this microphone is sent, without muting Teams
 let clock = null;
 let rings = [];
 const notes = new Map(); // ringId -> Notification
@@ -57,6 +59,7 @@ async function pollHealth() {
       ? `Teams extension connected${health.teamsComputers > 1 ? ` (${health.teamsComputers})` : ''}.`
       : 'Teams extension not connected.';
     $('extensionHealth').dataset.ok = health.teamsComputers ? 'true' : 'false';
+    if (health.teamsSound) showTeamsSoundStatus(health.teamsSound);
   } catch {
     $('serverHealth').textContent = 'Unreachable.';
     $('serverHealth').dataset.ok = 'false';
@@ -74,7 +77,25 @@ function setMuted(value) {
   $('mute').setAttribute('aria-pressed', muted);
   $('mute').querySelector('use').setAttribute('href', muted ? '#ic-mic-off' : '#ic-mic');
   $('mute').querySelector('.label').textContent = muted ? 'Unmute' : 'Mute';
-  if (active) setStatus(muted ? `Muted — ${active.caller} can't hear you.` : `Talking to ${active.caller}.`);
+  showTalking();
+}
+
+/**
+ * Send audio: while off (held), nothing from this microphone is sent, but unlike Mute, Teams on the
+ * Teams computer isn't muted: it still shows this side as unmuted. Each new call starts with it on.
+ */
+function setHeld(value) {
+  held = !!value;
+  $('sendAudio').setAttribute('aria-pressed', held);
+  $('sendAudio').querySelector('.label').textContent = held ? 'Send audio: off' : 'Send audio: on';
+  showTalking();
+}
+
+function showTalking() {
+  if (!active) return;
+  if (muted) setStatus(`Muted — ${active.caller} can't hear you.`);
+  else if (held) setStatus(`Send audio is off — ${active.caller} can't hear you (Teams still shows you unmuted).`);
+  else setStatus(`Talking to ${active.caller}.`);
 }
 
 const storage = {
@@ -178,10 +199,10 @@ function setKrispSpeakerRow() {
   $('useKrispSpeaker').checked = useKrispSpeaker;
 }
 
-/** Applies the chosen output device to `ctx` (the call's AudioContext): Krisp Speaker if turned on
- * and present, else back to the system default. Safe to call any time during a call. */
+/** Applies the chosen output device to `ctx` (the call's AudioContext, or the Teams sound's player):
+ * Krisp Speaker if turned on and present, else back to the system default. Safe to call any time. */
 async function applyOutputSink(ctx) {
-  if (!ctx.setSinkId) return; // older Chromium: stays on the default device
+  if (!ctx?.setSinkId) return; // older Chromium: stays on the default device
   const found = await krispSpeaker();
   krispSpeakerPresent = !!found;
   setKrispSpeakerRow(); // device labels (and so presence) may only become known once a call has opened a mic
@@ -373,7 +394,9 @@ function connect() {
   ws.onopen = () => ws.send(JSON.stringify(active ? { type: 'hello', token, resume: active.callId, have } : { type: 'hello', token }));
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') {
-      if (active && linked) { have++; play(e.data); }
+      // Caller audio from an extension before 0.9.0: with the Teams sound live, the caller is already
+      // heard in it, so it's only counted (for resuming), not played twice.
+      if (active && linked) { have++; if (!teamsSoundLive()) play(e.data); }
       return;
     }
     const msg = JSON.parse(e.data);
@@ -384,8 +407,9 @@ function connect() {
         if (!active) setStatus('Connected. Waiting for calls.');
         $('login').hidden = true;
         $('main').hidden = false;
+        listen();
         break;
-      case 'calls': render(msg); break;
+      case 'calls': render(msg); if (msg.teamsSound) showTeamsSoundStatus(msg.teamsSound); break;
       case 'taken':
         answering = null;
         if (active?.callId === msg.callId) resumed(msg);
@@ -403,6 +427,7 @@ function connect() {
     updateRinging([]);
     if (e.code === 4001) {
       endCall();
+      stopListening();
       wantConnected = false;
       storage.set('');
       showLogin('Wrong operator token.');
@@ -410,7 +435,7 @@ function connect() {
     }
     // Another Call Bridge window picked this call up: it's that window's now.
     if (e.code === 4003) endCall('This call continued in another Safe Job window.');
-    if (!wantConnected) { endCall(); showLogin('Signed out.'); return; }
+    if (!wantConnected) { endCall(); stopListening(); showLogin('Signed out.'); return; }
     if (active) {
       // Network blip or server restart mid-call: keep the call, its sound and the microphone going and
       // reconnect fast; the server holds the call and both sides catch up on what they missed.
@@ -437,6 +462,7 @@ function resumed(msg) {
   have = msg.seq;
   sentUpTo = Math.min(msg.got, produced);
   setMuted(msg.muted ?? muted);
+  setHeld(msg.held ?? held);
   sendMic();
 }
 
@@ -544,6 +570,7 @@ function unlockSound() {
   ringCtx ||= new AudioContext();
   ringCtx.resume().catch(() => {});
   if (audio?.ctx.state === 'suspended') audio.ctx.resume().catch(() => {});
+  teams.unlock();
 }
 
 function ringBurst() {
@@ -591,13 +618,15 @@ function updateRinging(next) {
 
 // ---- Call audio -------------------------------------------------------------------------------
 
-async function startCall(callId, caller, startMuted = false, { seq = 0, got = 0 } = {}) {
+async function startCall(callId, caller, startMuted = false, { seq = 0, got = 0, held: startHeld = false } = {}) {
   endCall();
   active = { callId, caller, since: Date.now() };
   linked = true;
   have = seq;
   produced = sentUpTo = got; // this microphone's frames are numbered on from what the call already has
   setMuted(startMuted);
+  setHeld(startHeld);
+  $('micLevel').hidden = false;
   updateRinging(rings);
   $('active').hidden = false;
   $('activeCaller').textContent = caller;
@@ -653,7 +682,9 @@ async function startCall(callId, caller, startMuted = false, { seq = 0, got = 0 
     });
     const toPcm = downsampler(ctx.sampleRate, (pcm) => {
       if (mine.micFrames++ < 250) mine.micPeak = Math.max(mine.micPeak, peakOf(pcm)); // the first 5 s, for reportSound
-      if (!muted && audio === mine) keepMic(pcm);
+      if (audio !== mine) return;
+      micBar.feedPcm(pcm); // before Mute and Send audio: the meter shows the microphone works either way
+      if (!muted && !held) keepMic(pcm);
     });
     tap.port.onmessage = (e) => toPcm(e.data);
     src.connect(highpass).connect(antiAlias).connect(tap).connect(new GainNode(ctx, { gain: 0 })).connect(ctx.destination);
@@ -710,8 +741,10 @@ function endCall(message) {
   lostAt = 0;
   kept = [];
   setMuted(false); // the next call starts unmuted unless the Teams computer says otherwise
+  setHeld(false);  // and sending
   clearTimeout(clock);
   $('active').hidden = true;
+  $('micLevel').hidden = true;
   if (wasActive) updateRinging(rings);
   if (message) setStatus(message);
 }
@@ -841,6 +874,219 @@ function downsampler(fromRate, emit) {
   };
 }
 
+// ---- Teams sound: everything the Teams tab plays, live ------------------------------------------
+// The extension captures the Teams computer's Teams tab and the server relays it on /listen, all the
+// time, in or out of a call: the caller of a call taken here, meetings, ringtones. It plays through a
+// WebRTC connection to this page itself (a loopback), because Chrome's echo canceller only removes
+// what WebRTC plays from the microphone: on speakers, the caller would otherwise hear themselves.
+const TEAMS_START_S = 0.15;   // jitter buffer
+const TEAMS_CATCHUP_S = 0.4;  // more waiting than this: leave out quiet frames, never sound
+const TEAMS_LIVE_MS = 1000;   // a frame within this long: the Teams sound is coming in
+let listenWs = null;
+let listenRetry = 0;
+let listenTimer = null;
+let teamsAt = 0;              // performance.now() of the last Teams sound frame
+let teamsStatus = { live: false, reason: '' };
+
+const teamsSoundLive = () => performance.now() - teamsAt < TEAMS_LIVE_MS;
+
+/** The player: AudioContext -> stream -> loopback RTCPeerConnection pair -> <audio>. */
+const teams = (() => {
+  let p = null; // { ctx, dest, a, b, el, nextTime }
+
+  function ensure() {
+    if (p) return p;
+    const ctx = new AudioContext({ sampleRate: 48000 });
+    const dest = ctx.createMediaStreamDestination();
+    const a = new RTCPeerConnection();
+    const b = new RTCPeerConnection();
+    a.onicecandidate = (e) => e.candidate && b.addIceCandidate(e.candidate).catch(() => {});
+    b.onicecandidate = (e) => e.candidate && a.addIceCandidate(e.candidate).catch(() => {});
+    const el = new Audio();
+    el.autoplay = true;
+    b.ontrack = (e) => { el.srcObject = new MediaStream([e.track]); el.play().catch(() => {}); };
+    a.addTrack(dest.stream.getAudioTracks()[0], dest.stream);
+    (async () => {
+      try {
+        await a.setLocalDescription(await a.createOffer());
+        await b.setRemoteDescription(a.localDescription);
+        await b.setLocalDescription(await b.createAnswer());
+        await a.setRemoteDescription(b.localDescription);
+      } catch (err) {
+        setStatus(`Teams sound can't play here: ${err.message}`);
+      }
+    })();
+    p = { ctx, dest, a, b, el, nextTime: 0 };
+    ctx.resume().catch(() => {});
+    applyOutputSink(el);
+    return p;
+  }
+
+  return {
+    play(pcm) {
+      const { ctx, dest } = ensure();
+      if (ctx.state !== 'running') return; // Chrome holds sound back until a click (see unlockSound)
+      const samples = new Int16Array(pcm);
+      const buf = ctx.createBuffer(1, samples.length, RATE);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) ch[i] = samples[i] / 0x8000;
+      const now = ctx.currentTime;
+      if (p.nextTime < now + 0.01) p.nextTime = now + TEAMS_START_S;
+      if (p.nextTime - now > TEAMS_CATCHUP_S && rms(ch) < QUIET_RMS) return;
+      const src = new AudioBufferSourceNode(ctx, { buffer: buf });
+      src.connect(dest);
+      src.start(p.nextTime);
+      p.nextTime += buf.duration;
+    },
+    unlock() {
+      if (!p) return;
+      p.ctx.resume().catch(() => {});
+      p.el.play().catch(() => {});
+    },
+    get blocked() { return !!p && (p.ctx.state !== 'running' || p.el.paused); },
+    /** How far behind the Teams sound plays here: what's waiting in the jitter buffer, plus the
+     * loopback's own WebRTC jitter buffer (seconds). For checking the delay, not shown. */
+    async latency() {
+      if (!p) return null;
+      let jitter = 0;
+      (await p.b.getStats()).forEach((s) => {
+        if (s.type === 'inbound-rtp' && s.kind === 'audio' && s.jitterBufferEmittedCount) jitter = s.jitterBufferDelay / s.jitterBufferEmittedCount;
+      });
+      return { bufferedS: Math.max(0, p.nextTime - p.ctx.currentTime), loopbackS: jitter, outputS: p.ctx.outputLatency || 0 };
+    },
+    applyOutput() { if (p) applyOutputSink(p.el); },
+    close() {
+      if (!p) return;
+      p.a.close();
+      p.b.close();
+      p.el.srcObject = null;
+      p.ctx.close();
+      p = null;
+    },
+  };
+})();
+
+function listen() {
+  if (listenWs && listenWs.readyState <= WebSocket.OPEN) return;
+  clearTimeout(listenTimer);
+  const sock = listenWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/listen`);
+  sock.binaryType = 'arraybuffer';
+  sock.onopen = () => sock.send(JSON.stringify({ type: 'hello', token }));
+  sock.onmessage = (e) => {
+    if (typeof e.data !== 'string') {
+      teamsAt = performance.now();
+      teamsBar.feedPcm(e.data);
+      teams.play(e.data);
+      return;
+    }
+    const msg = JSON.parse(e.data);
+    if (msg.type === 'ready') listenRetry = 0;
+    else if (msg.type === 'teams-sound') showTeamsSoundStatus(msg);
+  };
+  sock.onclose = () => {
+    if (listenWs !== sock) return;
+    listenWs = null;
+    if (!wantConnected) return;
+    listenTimer = setTimeout(listen, Math.min(15000, 1000 * 2 ** listenRetry++));
+  };
+}
+
+function stopListening() {
+  clearTimeout(listenTimer);
+  const sock = listenWs;
+  listenWs = null;
+  sock?.close();
+  teams.close();
+}
+
+const TEAMS_SOUND_HOWTO = 'On the Teams computer, right-click the Teams page and choose "Send Teams sound to Safe Job".';
+
+function showTeamsSoundStatus(status) {
+  teamsStatus = status;
+  $('teamsSoundHealth').textContent = status.live
+    ? 'Teams sound coming in.'
+    : `Teams sound not coming in. ${TEAMS_SOUND_HOWTO}`;
+  $('teamsSoundHealth').dataset.ok = status.live ? 'true' : 'false';
+}
+
+// ---- Level meters ------------------------------------------------------------------------------
+// "From Teams": the Teams sound as it arrives. "Your microphone": this microphone on a call, before
+// Mute and Send audio, labelled with whether it's sent. Same model as the extension's side panel:
+// -60..0 dBFS, a level held 150 ms then falling 30 dB/s, a peak marker held 1.5 s; a frame that
+// reaches full scale marks the microphone as clipping for 2 s.
+const FLOOR_DB = -60;
+const NO_SIGNAL_MS = 500;
+const FALL_DB_PER_S = 30;
+const HOLD_MS = 150;
+const PEAK_HOLD_MS = 1500;
+const CLIP_SHOW_MS = 2000;
+const share = (db) => Math.max(0, Math.min(100, ((db - FLOOR_DB) / -FLOOR_DB) * 100));
+
+function meter(fill, peakMark, clipMark) {
+  const m = { level: FLOOR_DB, raisedAt: 0, peak: FLOOR_DB, peakAt: 0, at: 0, clipAt: -Infinity };
+  return {
+    get level() { return m.level; },
+    get at() { return m.at; },
+    /** One 20 ms frame of PCM s16le. */
+    feedPcm(pcm) {
+      const s = new Int16Array(pcm);
+      let sum = 0;
+      let peak = 0;
+      for (let i = 0; i < s.length; i++) { sum += s[i] * s[i]; peak = Math.max(peak, Math.abs(s[i])); }
+      const db = sum ? 20 * Math.log10(Math.sqrt(sum / s.length) / 32768) : -100;
+      const now = performance.now();
+      m.at = now;
+      if (peak >= 32767) m.clipAt = now;
+      if (db >= m.level) { m.level = db; m.raisedAt = now; }
+      if (db >= m.peak) { m.peak = db; m.peakAt = now; }
+    },
+    /** Moves the bar; returns whether frames are still arriving. */
+    draw(now, dt) {
+      const receiving = now - m.at < NO_SIGNAL_MS;
+      if (!receiving) m.level = m.peak = FLOOR_DB;
+      else if (now - m.raisedAt > HOLD_MS) m.level = Math.max(FLOOR_DB, m.level - FALL_DB_PER_S * dt);
+      if (now - m.peakAt > PEAK_HOLD_MS) m.peak = Math.max(m.level, m.peak - FALL_DB_PER_S * dt);
+      fill.style.clipPath = `inset(0 ${100 - share(m.level)}% 0 0)`;
+      peakMark.style.left = `${share(m.peak)}%`;
+      if (clipMark) clipMark.hidden = now - m.clipAt > CLIP_SHOW_MS;
+      return receiving;
+    },
+  };
+}
+
+const teamsBar = meter($('fromTeamsFill'), $('fromTeamsPeak'));
+const micBar = meter($('micFill'), $('micPeak'), $('micClip'));
+
+let lastDraw = 0;
+function drawMeters(now) {
+  requestAnimationFrame(drawMeters);
+  const dt = lastDraw ? (now - lastDraw) / 1000 : 0;
+  lastDraw = now;
+  if ($('main').hidden) return;
+
+  const arriving = teamsBar.draw(now, dt);
+  let state, detail, on;
+  if (!teamsStatus.live && !arriving) {
+    [state, on, detail] = ['Not available', false, `The Teams computer isn't sending its sound. ${TEAMS_SOUND_HOWTO}`];
+  } else if (teams.blocked) {
+    [state, on, detail] = ['Click to hear', false, 'Click anywhere in this window to hear Teams (Chrome keeps sound off until you do).'];
+  } else {
+    [state, on, detail] = ['Live', true, arriving ? `${Math.round(teamsBar.level)} dBFS` : 'Teams is silent.'];
+  }
+  $('fromTeamsState').textContent = state;
+  $('fromTeamsState').dataset.state = on ? 'on' : 'off';
+  $('fromTeamsDetail').textContent = detail;
+
+  if ($('micLevel').hidden) return;
+  const hearing = micBar.draw(now, dt);
+  const sending = !muted && !held;
+  $('micState').textContent = muted ? 'Muted' : held ? 'Held' : 'Sending';
+  $('micState').dataset.state = sending ? 'on' : 'held';
+  $('micDetail').textContent = !hearing ? 'Nothing from the microphone.'
+    : `${Math.round(micBar.level)} dBFS${$('micClip').hidden ? '' : ' — too loud (clipping): lower the microphone level'}`;
+}
+requestAnimationFrame(drawMeters);
+
 // ---- Wiring -----------------------------------------------------------------------------------
 
 $('login').addEventListener('submit', (e) => {
@@ -857,6 +1103,13 @@ $('mute').addEventListener('click', () => {
   setMuted(next);
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'mute', muted: next }));
 });
+// Send audio is this app's alone: it stops (or resumes) sending at once and leaves Teams' mute alone.
+// The Teams computer is told only so its side panel can show "Held by the app".
+$('sendAudio').addEventListener('click', () => {
+  const next = !held;
+  setHeld(next);
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'send-hold', held: next }));
+});
 $('notHeadset').addEventListener('click', () => { if (!krispActive()) switchMic(micSource === 'camera' ? 'headset' : 'camera'); });
 $('useKrisp').addEventListener('change', () => {
   useKrisp = $('useKrisp').checked;
@@ -868,6 +1121,7 @@ $('useKrispSpeaker').addEventListener('change', () => {
   useKrispSpeaker = $('useKrispSpeaker').checked;
   storage.set(useKrispSpeaker ? 'on' : '', KRISP_SPEAKER_KEY);
   if (audio?.ctx) applyOutputSink(audio.ctx);
+  teams.applyOutput();
 });
 navigator.mediaDevices?.addEventListener('devicechange', () => refreshKrisp());
 setMicSourceButton();

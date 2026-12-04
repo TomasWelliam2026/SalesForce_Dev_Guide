@@ -115,5 +115,21 @@ label.check input[type=checkbox]:focus-visible { outline: 2px solid var(--green)
 .calls li.card.ring { border-color: var(--amber); }
 .calls li.card.ring .row { margin-top: 0; }
 
+/* ---- Level meters: -60..0 dBFS, green for speech, amber when loud, red near clipping ---- */
+.level + .level { margin-top: 12px; }
+.level[hidden] { display: none; }
+.level-top { display: flex; justify-content: space-between; margin-bottom: 4px; font: 12px var(--mono); color: var(--muted); }
+.level-state { font-weight: 600; }
+.level-state[data-state=on] { color: var(--green); }
+.level-state[data-state=off] { color: var(--danger); }
+.level-state[data-state=held] { color: var(--amber); }
+.meter { position: relative; height: 12px; border-radius: 3px; background: var(--field); border: 1px solid var(--line); overflow: hidden; }
+.meter div { position: absolute; inset: 0; clip-path: inset(0 100% 0 0); background: linear-gradient(90deg, var(--green) 0 75%, var(--amber) 75% 90%, var(--danger) 90%); }
+.meter span { position: absolute; top: 0; bottom: 0; width: 2px; left: 0; background: var(--fg); }
+.meter b { position: absolute; top: 0; bottom: 0; right: 0; width: 6px; background: var(--danger); }
+.meter b[hidden] { display: none; }
+.level-db { margin-top: 3px; font: 12px var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+button[aria-pressed=true]#sendAudio { background: var(--amber); border-color: var(--amber); color: #15171a; }
+
 .preview[hidden] { display: none; }
 .preview { margin-top: 10px; width: 100%; max-width: 240px; border-radius: 4px; background: #000; display: block; border: 1px solid var(--line); }

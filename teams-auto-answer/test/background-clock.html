@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Background clock test</title>
+<!-- Checks that the app's voice keeps going into the call evenly, 20 ms at a time, while the Teams tab
+     is in the background (someone working in an Outlook tab): Chrome slows a background tab's timers to
+     once a second, which would send it in one-second bursts the caller hears as dropouts. The outgoing
+     audio is clocked by the call's incoming audio instead. Measured where the caller receives it:
+     jitter and the share of audio the caller's side had to make up (concealed).
+     node test/serve.js 8765, open http://localhost:8765/test/background-clock.html, press Start, then
+     switch to another tab within 3 s and come back after about 35 s. Teams' player is muted, so the
+     tab isn't "playing sound" (which would exempt it from the slowdown). pageTimerPerSecond shows
+     whether Chrome slowed the tab down at all: on 2026-12-05 it didn't (45/s while hidden; the open
+     WebRTC call seems to exempt it), so this shows the audio stays even, not that the clock beat a
+     slowdown. The live test with an Outlook tab in front is the real check. -->
+<script src="../page-audio.js"></script>
+<button id="start">Start</button>
+<pre id="out"></pre>
+<script>
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += `${s}\n`; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** What the caller (a) has received from the Teams side so far. */
+async function received(pc) {
+  const r = { packets: 0, samples: 0, concealed: 0, jitter: 0 };
+  (await pc.getStats()).forEach((s) => {
+    if (s.type !== 'inbound-rtp' || s.kind !== 'audio') return;
+    r.packets += s.packetsReceived || 0;
+    r.samples += s.totalSamplesReceived || 0;
+    r.concealed += s.concealedSamples || 0;
+    r.jitter = Math.max(r.jitter, s.jitter || 0);
+  });
+  return r;
+}
+
+document.getElementById('start').onclick = async () => {
+  const ch = new MessageChannel();
+  window.postMessage({ __tca: 'connect' }, '*', [ch.port2]);
+  const notes = [];
+  ch.port1.onmessage = ({ data }) => { if (data.type !== 'voice') notes.push(data.type); };
+
+  // The caller's audio comes from the audio thread (an oscillator), not a page timer: like real
+  // network audio, it keeps its pace in a background tab.
+  const ctx = new AudioContext();
+  await ctx.resume();
+  const osc = new OscillatorNode(ctx, { frequency: 440 });
+  const dest = ctx.createMediaStreamDestination();
+  osc.connect(new GainNode(ctx, { gain: 0.3 })).connect(dest);
+  osc.start();
+  const a = new RTCPeerConnection();
+  const b = new RTCPeerConnection();
+  a.onicecandidate = (e) => e.candidate && b.addIceCandidate(e.candidate);
+  b.onicecandidate = (e) => e.candidate && a.addIceCandidate(e.candidate);
+  const teamsPlayer = new Audio();
+  teamsPlayer.muted = true;
+  b.ontrack = (e) => { teamsPlayer.srcObject = new MediaStream([e.track]); teamsPlayer.play().catch(() => {}); };
+  a.addTrack(dest.stream.getAudioTracks()[0]);
+  await a.setLocalDescription(await a.createOffer());
+  await b.setRemoteDescription(a.localDescription);
+  // Like Teams: its microphone (the relay track page-audio.js hands out) on the offered audio line.
+  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  b.addTrack(mic.getAudioTracks()[0], mic);
+  await b.setLocalDescription(await b.createAnswer());
+  await a.setRemoteDescription(b.localDescription);
+  for (let i = 0; i < 50 && b.connectionState !== 'connected'; i++) await wait(100);
+  ch.port1.postMessage({ type: 'arm', callId: 't1' });
+  log('Bridged. Switch to another tab now, and come back in about 35 s.');
+  await wait(3000);
+  const hiddenAtStart = document.visibilityState === 'hidden';
+  const t0 = performance.now();
+  const r0 = await received(a);
+  // How often a 20 ms page timer actually fires meanwhile: about 1/s shows Chrome was slowing this
+  // tab down, as it does the Teams tab when someone works in another tab.
+  let timerTicks = 0;
+  const timer = setInterval(() => timerTicks++, 20);
+  let worstJitter = 0;
+  while (performance.now() - t0 < 30000) {
+    await wait(1000);
+    worstJitter = Math.max(worstJitter, (await received(a)).jitter);
+  }
+  const seconds = (performance.now() - t0) / 1000;
+  clearInterval(timer);
+  const r1 = await received(a);
+  const perSecond = (r1.packets - r0.packets) / seconds;
+  const concealedShare = (r1.concealed - r0.concealed) / Math.max(1, r1.samples - r0.samples);
+  const hiddenAtEnd = document.visibilityState === 'hidden';
+  ch.port1.postMessage({ type: 'stop', callId: 't1', reason: 'test over' });
+  await wait(300);
+  const result = {
+    started: notes.includes('started'),
+    hiddenAtStart, hiddenAtEnd,
+    seconds: Math.round(seconds),
+    pageTimerPerSecond: Math.round(timerTicks / seconds * 10) / 10, // 50 in front; about 1 when slowed down
+    packetsPerSecond: Math.round(perSecond * 10) / 10, // 50 expected (20 ms frames)
+    worstJitterMs: Math.round(worstJitter * 1000),       // a few ms when even; hundreds when sent in bursts
+    concealedPercent: Math.round(concealedShare * 1000) / 10,
+  };
+  result.pass = result.started && hiddenAtEnd && Math.abs(perSecond - 50) <= 2
+    && worstJitter < 0.03 && concealedShare < 0.02;
+  log(JSON.stringify(result, null, 1));
+  document.title = result.pass ? 'PASS' : 'FAIL';
+};
+</script>

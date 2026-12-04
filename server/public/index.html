@@ -24,6 +24,8 @@
     <symbol id="ic-phone" viewBox="0 0 20 20"><path d="M4 4c0 7 5 12 12 12l2-3-4-2-2 2a9 9 0 0 1-5-5l2-2-2-4z"/></symbol>
     <symbol id="ic-phone-ring" viewBox="0 0 20 20"><path d="M4 4c0 7 5 12 12 12l2-3-4-2-2 2a9 9 0 0 1-5-5l2-2-2-4z"/><path d="M13 2.5a4.5 4.5 0 0 1 2.8 2.8"/><path d="M15 1a7.3 7.3 0 0 1 4 4"/></symbol>
     <symbol id="ic-list" viewBox="0 0 20 20"><path d="M4 5h12M4 10h12M4 15h8"/></symbol>
+    <symbol id="ic-send" viewBox="0 0 20 20"><path d="M3 10h9"/><path d="M9 6l4 4-4 4"/><path d="M15 5v10"/></symbol>
+    <symbol id="ic-levels" viewBox="0 0 20 20"><path d="M3 12v3M7 8v7M11 5v10M15 9v6"/></symbol>
   </svg>
   <main>
     <header class="top">
@@ -34,6 +36,7 @@
       <p id="serverAddress" class="muted"></p>
       <p id="serverHealth" class="stations" role="status"></p>
       <p id="extensionHealth" class="stations" role="status"></p>
+      <p id="teamsSoundHealth" class="stations" role="status"></p>
       <p id="status" class="status" role="status">Not connected.</p>
     </section>
 
@@ -69,6 +72,7 @@
         <strong id="activeCaller"></strong> <span id="activeClock" class="muted"></span>
         <div class="row">
           <button id="mute"><svg class="ic"><use href="#ic-mic"/></svg><span class="label">Mute</span></button>
+          <button id="sendAudio" aria-pressed="false" title="Stop or resume sending your voice to the caller, without muting: Teams still shows you unmuted"><svg class="ic"><use href="#ic-send"/></svg><span class="label">Send audio: on</span></button>
           <button id="notHeadset" aria-pressed="false" title="Talk through the camera's microphone instead of the headset (e.g. when you take the headset off)"><svg class="ic"><use href="#ic-headset"/></svg><span class="label">Not Headset</span></button>
           <button id="release" title="Stop hearing this call; the caller stays connected"><svg class="ic"><use href="#ic-release"/></svg>Release</button>
           <button id="handBack" title="Stop the bridge; the person at the Teams computer gets the call back"><svg class="ic"><use href="#ic-handback"/></svg>Hand back to Teams computer</button>
@@ -91,6 +95,20 @@
           </label>
         </div>
         <video id="cameraPreview" class="preview" autoplay muted playsinline hidden></video>
+      </section>
+
+      <section class="panel">
+        <h2><svg class="ic"><use href="#ic-levels"/></svg>Audio levels</h2>
+        <div class="level">
+          <div class="level-top"><span>From Teams</span><span id="fromTeamsState" class="level-state">…</span></div>
+          <div class="meter"><div id="fromTeamsFill"></div><span id="fromTeamsPeak"></span></div>
+          <div id="fromTeamsDetail" class="level-db"></div>
+        </div>
+        <div class="level" id="micLevel" hidden>
+          <div class="level-top"><span>Your microphone</span><span id="micState" class="level-state">…</span></div>
+          <div class="meter"><div id="micFill"></div><span id="micPeak"></span><b id="micClip" title="Clipping" hidden></b></div>
+          <div id="micDetail" class="level-db"></div>
+        </div>
       </section>
 
       <section id="callsSection" class="panel" hidden>

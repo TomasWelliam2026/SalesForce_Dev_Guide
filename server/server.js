@@ -10,10 +10,15 @@
 //              control" additionally offers a WebRTC video connection (signaled through /call and
 //              /operator as video-offer/-answer/-ice/-stop, relayed as-is below) carrying the
 //              operator's camera into the Teams call; turn-server.js is its TURN relay.
+//   /teams-sound  The extension sends everything the Teams tab plays here, all the time (tab capture,
+//              same PCM format): callers, meetings, ringtones, notifications.
+//   /listen    Every signed-in app gets that Teams sound live from here. Nothing is held: a listener
+//              that falls behind skips frames.
 //   /healthz   Liveness check for your hosting platform.
 //
 // A call nobody has taken is handled by FALLBACK: "silence" (default) or "echo" (the caller
-// hears themselves; for testing). Audio is relayed in memory only and never written to disk.
+// hears themselves, from the Teams sound; for testing). Audio is relayed in memory only and never
+// written to disk.
 // Run it behind TLS (wss://): call audio is private.
 const http = require('http');
 const fs = require('fs');
@@ -36,6 +41,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const ANSWER_ROUTE_MS = 60000;   // after Answer in the local app, the call that connects within this goes to that operator
 const ENDED_MEMORY_MS = 10 * 60000; // how long an ended call's id is remembered, to tell a reconnecting app it's over
 const HANG_UP_WAIT_MS = 15000;   // after the app's End call, how long Teams has to hang up before the call shows as still on
+const LIVE_MAX_BUFFERED = 15 * 640; // a listener with more than 300 ms of Teams sound not yet sent skips frames
 const STATIC = {
   '/': 'index.html', '/console.js': 'console.js', '/capture-worklet.js': 'capture-worklet.js', '/console.css': 'console.css',
   '/manifest.webmanifest': 'manifest.webmanifest', '/sw.js': 'sw.js', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png',
@@ -106,6 +112,10 @@ const stations = new Set();
 const rings = new Map();
 /** ringId -> operator who pressed Answer; the call that connects with this ringId goes to them */
 const answeredBy = new Map();
+/** Apps listening to the Teams sound (/listen). */
+const listeners = new Set();
+/** The extension's /teams-sound connection, if any, and why there is none otherwise. */
+const teamsSound = { source: null, since: 0, reason: 'The Teams computer has not sent its sound yet.' };
 
 function callList() {
   return [...calls.values()].filter(c => !c.hangingUp).map(c => ({
@@ -122,9 +132,17 @@ function stationList() {
   return [...stations].map(s => ({ address: s.remote, client: s.client || 'unknown client' }));
 }
 
+/** Whether the Teams computer's sound is coming in, for the apps and /healthz. */
+function teamsSoundStatus() {
+  const s = teamsSound.source;
+  return s
+    ? { live: true, address: s.remote, client: s.client, since: teamsSound.since }
+    : { live: false, reason: teamsSound.reason };
+}
+
 /** Tells every operator about live calls, ringing calls and which Teams computers are linked. */
 function broadcastCalls() {
-  const msg = { type: 'calls', calls: callList(), rings: ringList(), stations: stations.size, stationList: stationList() };
+  const msg = { type: 'calls', calls: callList(), rings: ringList(), stations: stations.size, stationList: stationList(), teamsSound: teamsSoundStatus() };
   for (const op of operators) sendJson(op, { ...msg, mine: op.callId || null });
 }
 
@@ -139,9 +157,14 @@ function giveCallTo(call, op, have = null) {
   call.operator = op;
   call.awaitingOperator = false;
   op.callId = call.id;
+  // A call taken afresh sends the app's audio; only a resumed one keeps a hold (see 'send-hold').
+  if (have === null && call.held) {
+    call.held = false;
+    sendJson(call.ws, { type: 'send-hold', held: false });
+  }
   // seq: number of the last caller frame the app has (it counts on from there);
   // got: how many of the app's own frames the server has (it sends again everything after that).
-  sendJson(op, { type: 'taken', callId: call.id, caller: call.caller, muted: !!call.muted, seq: have ?? call.in.count, got: call.out.count });
+  sendJson(op, { type: 'taken', callId: call.id, caller: call.caller, muted: !!call.muted, held: !!call.held, seq: have ?? call.in.count, got: call.out.count });
   if (have !== null) account(call, 'in', replay(call.in, have, op));
 }
 
@@ -280,10 +303,13 @@ function onCallSocket(ws) {
         log(`call ${id.slice(0, 8)} started (${msg.client || 'unknown client'})${resume ? ', picked up again by the app that had it' : op ? ', answered from the local app' : ''}`);
       }
       call.canRewind = 'have' in msg; // extension 0.5.1 and later
+      // 0.9.0 and later send no caller audio here: the apps hear the caller in the Teams sound (/listen).
+      call.callerAudio = msg.callerAudio !== false;
       // got: the extension sends again every caller frame after this one.
       sendJson(ws, { type: 'ready', callId: id, format: FORMAT, handler: call.operator ? 'operator' : FALLBACK, iceServers: iceServersFor(ws), got: call.in.count });
       if (resumed) account(call, 'out', replay(call.out, have, ws)); // after 'ready': the extension ignores audio before it
       if (call.hangingUp) sendJson(ws, { type: 'end-call' }); // asked while it was away
+      if (call.held) sendJson(ws, { type: 'send-hold', held: true }); // set while it was away
       broadcastCalls();
     } else if (msg.type === 'mute-state' && call) {
       // The Teams computer's mute state (Teams' own Mute button, or the app's request applied there).
@@ -450,6 +476,14 @@ function onOperatorSocket(ws) {
         if (mine?.operator === ws) sendJson(mine.ws, { type: 'mute', muted: !!msg.muted });
         break;
       }
+      case 'send-hold': { // the app's Send audio switch: it stops sending itself; the extension only shows it
+        const mine = myCall();
+        if (mine?.operator !== ws) break;
+        mine.held = !!msg.held;
+        sendJson(mine.ws, { type: 'send-hold', held: mine.held });
+        log(`call ${mine.id.slice(0, 8)}: the app ${mine.held ? 'holds' : 'sends'} its audio`);
+        return; // nothing for the other apps to update
+      }
       case 'release':
         release('released');
         break;
@@ -513,6 +547,9 @@ function onStationSocket(ws) {
       case 'ring-ended':
         if (!rings.delete(msg.ringId)) return;
         break;
+      case 'teams-sound-state': // the extension's Teams sound capture, for this log (the apps see /listen)
+        log(`Teams computer ${ws.remote}: Teams sound ${String(msg.state).slice(0, 20)}${msg.reason ? `: ${String(msg.reason).slice(0, 300)}` : ''}`);
+        return;
       case 'answer-result': {
         const op = answeredBy.get(msg.ringId);
         if (!msg.ok) {
@@ -538,6 +575,86 @@ function onStationSocket(ws) {
   });
 }
 
+// ---- /teams-sound and /listen: everything the Teams tab plays, live -------------------------
+// The extension captures the Teams tab's sound and sends it here at all times; every signed-in app
+// plays it. Live only: a frame that can't go out at once to a listener is skipped for that listener.
+
+/** Tells every listener whether the Teams sound is coming in (on connect, and on every change). */
+function announceTeamsSound() {
+  const msg = { type: 'teams-sound', ...teamsSoundStatus() };
+  for (const l of listeners) sendJson(l, msg);
+  broadcastCalls();
+}
+
+function onTeamsSoundSocket(ws) {
+  let authed = false;
+  const helloTimer = setTimeout(() => ws.close(CLOSE.badHello, 'hello timeout'), HELLO_TIMEOUT_MS);
+
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) {
+      if (teamsSound.source !== ws) return;
+      for (const l of listeners) if (l.bufferedAmount < LIVE_MAX_BUFFERED) l.send(data, { binary: true });
+      // FALLBACK=echo: a call nobody has taken hears the Teams sound back (0.9.0 extensions send no
+      // caller audio on /call to echo).
+      if (FALLBACK === 'echo') {
+        for (const call of calls.values()) {
+          if (!call.operator && !call.awaitingOperator && !call.callerAudio && call.ws) call.ws.send(data, { binary: true });
+        }
+      }
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    if (authed || msg.type !== 'hello') return;
+    clearTimeout(helloTimer);
+    if (!tokenMatches(msg.token, CALL_TOKEN)) return reject(ws);
+    if (msg.format && (msg.format.sampleRate !== FORMAT.sampleRate || msg.format.encoding !== FORMAT.encoding)) {
+      sendJson(ws, { type: 'error', message: `Unsupported audio format; this server expects ${JSON.stringify(FORMAT)}.` });
+      return ws.close(CLOSE.badHello, 'format');
+    }
+    authed = true;
+    ws.client = String(msg.client || '').slice(0, 80) || 'unknown client';
+    const previous = teamsSound.source;
+    teamsSound.source = ws;
+    teamsSound.since = Date.now();
+    if (previous) {
+      log(`Teams sound now from ${ws.remote} (${ws.client}), replacing ${previous.remote}`);
+      previous.close(CLOSE.replaced, 'replaced');
+    } else {
+      log(`Teams sound coming in from ${ws.remote} (${ws.client})`);
+    }
+    sendJson(ws, { type: 'ready', format: FORMAT });
+    announceTeamsSound();
+  });
+
+  ws.on('close', () => {
+    clearTimeout(helloTimer);
+    if (teamsSound.source !== ws) return;
+    teamsSound.source = null;
+    teamsSound.reason = 'The Teams computer stopped sending its sound (tab closed, Chrome restarted, or connection lost).';
+    log(`Teams sound from ${ws.remote} stopped`);
+    announceTeamsSound();
+  });
+}
+
+function onListenSocket(ws) {
+  const helloTimer = setTimeout(() => ws.close(CLOSE.badHello, 'hello timeout'), HELLO_TIMEOUT_MS);
+  ws.on('message', (data, isBinary) => {
+    if (isBinary || listeners.has(ws)) return;
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    clearTimeout(helloTimer);
+    if (msg.type !== 'hello' || !tokenMatches(msg.token, OPERATOR_TOKEN)) return reject(ws);
+    listeners.add(ws);
+    sendJson(ws, { type: 'ready', format: FORMAT });
+    sendJson(ws, { type: 'teams-sound', ...teamsSoundStatus() });
+  });
+  ws.on('close', () => {
+    clearTimeout(helloTimer);
+    listeners.delete(ws);
+  });
+}
+
 // ---- HTTP + WebSocket upgrade ------------------------------------------------------------
 
 /** Path of a request, or null for junk that URL() can't parse (scanners send things like "//"). */
@@ -549,7 +666,10 @@ const server = http.createServer((req, res) => {
   const pathname = pathOf(req.url);
   if (pathname === null) { res.writeHead(400).end('bad request'); return; }
   if (pathname === '/healthz') {
-    const health = { ok: true, uptimeSec: Math.round(process.uptime()), calls: calls.size, ringing: rings.size, teamsComputers: stations.size, apps: operators.size };
+    const health = {
+      ok: true, uptimeSec: Math.round(process.uptime()), calls: calls.size, ringing: rings.size, teamsComputers: stations.size, apps: operators.size,
+      teamsSound: { ...teamsSoundStatus(), listeners: listeners.size },
+    };
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(health));
     return;
   }
@@ -571,9 +691,15 @@ const server = http.createServer((req, res) => {
 // perMessageDeflate defaults to on in `ws`; compressing every 20 ms audio frame adds CPU work and
 // jitter for no benefit (PCM doesn't compress well), which was contributing to choppy audio.
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
-const ROUTES = { '/call': onCallSocket, '/operator': onOperatorSocket, '/station': onStationSocket };
+const ROUTES = {
+  '/call': onCallSocket, '/operator': onOperatorSocket, '/station': onStationSocket,
+  '/teams-sound': onTeamsSoundSocket, '/listen': onListenSocket,
+};
 
-const WHO = { '/call': 'extension call', '/operator': 'Call Bridge app', '/station': 'Teams computer' };
+const WHO = {
+  '/call': 'extension call', '/operator': 'Call Bridge app', '/station': 'Teams computer',
+  '/teams-sound': 'Teams sound', '/listen': 'app (Teams sound)',
+};
 
 /** Closes a sign-in with a wrong token, and logs it so a misconfigured computer shows up in the log. */
 function reject(ws) {

@@ -1,10 +1,16 @@
 {
   "manifest_version": 3,
   "name": "Teams Call Answerer",
-  "version": "0.8.6",
-  "description": "Links Teams web to your Safe Job server, so calls ring, are answered and are talked on from the Safe Job app.",
+  "version": "0.9.0",
+  "description": "Links Teams web to your Safe Job server, so calls ring, are answered and are talked on from the Safe Job app, and Teams' sound is heard there.",
   "minimum_chrome_version": "116",
-  "permissions": ["storage", "tabs", "sidePanel", "alarms"],
+  "permissions": ["storage", "tabs", "sidePanel", "alarms", "tabCapture", "offscreen", "activeTab", "contextMenus"],
+  "commands": {
+    "send-teams-sound": {
+      "suggested_key": { "default": "Alt+Shift+S" },
+      "description": "Send this Teams tab's sound to the Safe Job app"
+    }
+  },
   "host_permissions": [
     "https://teams.microsoft.com/*",
     "https://teams.cloud.microsoft/*",
